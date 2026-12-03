@@ -2,23 +2,27 @@
 
 [![ci](https://github.com/deepmsg/deepbook/actions/workflows/ci.yml/badge.svg)](https://github.com/deepmsg/deepbook/actions/workflows/ci.yml)
 
-An order book, matching engine, and FIX 4.4 acceptor, built as a **deterministic
-state machine** on top of [deepmsg](https://github.com/deepmsg/deepmsg).
+An order book, matching engine, and order gateways for FIX 4.4 and
+DeepOUCH/1.0, built as a **deterministic state machine** on top of
+[deepmsg](https://github.com/deepmsg/deepmsg).
 
 The goal is a runnable vertical slice that can be demonstrated and measured:
-FIX client → gateway → replicated log → risk → matching → execution reports →
-market data → snapshot/recovery, with a client-side RTT number and a replay
-that produces the same state twice.
+FIX or DeepOUCH client → gateway → replicated log → risk → matching →
+execution reports → market data → snapshot/recovery, with a client-side RTT
+number and a replay that produces the same state twice.
 
-> Status: **M0–M5 merged.** The FIX session, epoll/io_uring acceptor, engine
-> seam, matching engine, market-data channels and dashboard are in place. M4
-> adds engine snapshot/restore, the `ClusteredService` adapter and
-> `engine-container`, the gateway's `ClusterEngine`, `fix-gateway --cluster`,
-> and a process e2e that kills the engine's host and continues the book from
-> the recovered state (ADR 0005, ADR 0006). M5 adds the open-loop `fix-bench`
-> client, opt-in journal batching and the epoll/io_uring comparison (ADR 0007,
-> ADR 0009), plus the market-data → admin → WebSocket/Grafana path
-> (ADR 0008).
+> Status: **M0–M6 merged, and the seat work (M7).** The FIX session,
+> epoll/io_uring acceptor, engine seam, matching engine, market-data channels
+> and dashboard are in place. M4 adds engine snapshot/restore, the
+> `ClusteredService` adapter and `engine-container`, the gateway's
+> `ClusterEngine`, `fix-gateway --cluster`, and a process e2e that kills the
+> engine's host and continues the book from the recovered state (ADR 0005,
+> ADR 0006). M5 adds the open-loop `fix-bench` client, opt-in journal batching
+> and the epoll/io_uring comparison (ADR 0007, ADR 0009), plus the
+> market-data → admin → WebSocket/Grafana path (ADR 0008). M6 replaces the
+> book with a price band and a radix-64 bitmap (ADR 0011). M7 adds the
+> per-seat outbox and `DBS3` snapshots, multi-seat FIX routing and the
+> DeepOUCH/1.0 `ouch-gateway` (ADR 0012).
 
 ## What deepmsg provides, and what deepbook brings
 
@@ -33,8 +37,8 @@ deepbook  ──▶  deepmsg
 
 - deepmsg owns ordering, the replicated log, snapshots, recovery, transport,
   and cluster membership.
-- deepbook owns the order book, matching, risk, the FIX session, market data,
-  and the UI.
+- deepbook owns the order book, matching, risk, the FIX and DeepOUCH sessions,
+  market data, and the UI.
 
 The matching engine is a pure state machine (`engine-core`) that depends only
 on `types`; the cluster adapter (`engine-cluster`) is the only crate that knows
@@ -43,16 +47,18 @@ about `deepmsg-cluster-service`.
 ## Architecture
 
 ```
-FIX client ──TCP──▶ fix-gateway ──▶ deepmsg cluster (log / consensus)
-                         ▲                    │
-                         │ egress             ▼
-                         └──────────── engine (ClusteredService)
-                                              │
-                                              ▼
-                                        market-data ──▶ UI / recovery
+FIX client  ──TCP──▶ fix-gateway  ──┐
+OUCH client ──TCP──▶ ouch-gateway ──┴──▶ deepmsg cluster (log / consensus)
+                                                 │
+                                                 ▼
+                                       engine (ClusteredService)
+                                                 │
+                                                 ▼
+                                           market-data ──▶ UI / recovery
 ```
 
-A single-node cluster is the default deployment. Three nodes are used only for
+Cluster egress returns through the same gateway connections. A single-node
+cluster is the default deployment. Three nodes are used only for
 the failover demo; a single node is a first-class configuration (quorum of one),
 not a degraded mode.
 
@@ -68,11 +74,15 @@ and the local patch recipe are in [`docs/deps.md`](docs/deps.md).
 crates/
   types/           Price/Qty/OrderId/...; SBE constants
   fix/             FIX 4.4 session + codec + outbound journal
-  gateway/         FIX acceptor, session registry, cluster client
+  ouch/            DeepOUCH/1.0 wire codec (frames, catalog, u64↔ClientOrderId)
+  gateway/         FIX and DeepOUCH acceptors, seat registry, cluster client
   engine-core/     pure state machine: order book, matching, risk
-  engine-cluster/  ClusteredService adapter; snapshot serialization
+  engine-cluster/  ClusteredService adapter; seat outbox; snapshots
   marketdata/      incremental/snapshot/recovery
   admin/           HTTP/WS, kill switch, metrics and the UI host
+  io/              epoll and io_uring behind one completion loop
+  http/            the admin's HTTP/1.1 server
+  codec/snapshot/  generated SBE codec for the engine snapshot record
   bench/           open-loop client, latency harness
   spike/           cluster checks: process control, latency, recovery
   ui/              static dashboard (not a workspace member)
@@ -111,7 +121,9 @@ cargo run -p deepbook-gateway --bin fix-gateway -- \
 It accepts the configured `SenderCompID`/`TargetCompID` pair (default
 `DEEPBOOK`/`CLIENT`) and journals each session under `--session-dir`. Without
 `--cluster` the M1 stub answers; with it the matching engine runs in the
-cluster (below). `--help` lists the options.
+cluster (below). This is the single-seat mode; `--cluster --seats seats.toml`
+hosts many FIX seats on one port (see [Multi-seat routing and
+DeepOUCH](#multi-seat-routing-and-deepouch-m7)). `--help` lists the options.
 
 ## Cluster mode (M4)
 
@@ -187,7 +199,7 @@ sets `DEEPBOOK_E2E_REQUIRED=1` so a missing binary fails the job instead of
 skipping it. The io_uring variant stays local because it depends on the
 runner's kernel and seccomp policy.
 
-### Three-node failover (M6)
+### Three-node failover
 
 `fix-gateway` reaches a multi-member cluster through `--ingress-endpoints` and
 an egress channel on a driver of its own. `crates/spike`'s `failover` run
@@ -246,6 +258,60 @@ two halves of the script.
 `fix-scenario` is the client behind the first of those: it replays a script in
 which every line carries the terminal status, cumulative quantity and fill
 prices the engine must produce, and fails on the first line that disagrees.
+
+## Multi-seat routing and DeepOUCH (M7)
+
+One gateway hosts many seats over one cluster session. A seat is one account
+and one protocol, fixed in `seats.toml`; `engine-container`, `fix-gateway` and
+`ouch-gateway` load the same file and print its hash, so a run log shows
+whether the copies agree, and the service refuses a `BindSeat` whose seat or
+account does not match its own copy:
+
+```toml
+[[seat]]
+seat_id = 1
+account_id = 11
+protocol = "ouch"
+token = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+[[seat]]
+seat_id = 2
+account_id = 12
+protocol = "fix"
+sender = "DEEPBOOK"
+target = "CLIENT"
+journal = "seats/2"          # optional; default seat_<id>
+```
+
+Start the container with `-Ddeepbook.seats=seats.toml`. `fix-gateway
+--cluster --seats seats.toml` routes the first `Logon` by `49`/`56` to its
+configured FIX seat, so one port hosts every FIX seat; the OUCH seats are
+served by `ouch-gateway`, which logs them in with the seat id and the seat's
+32-byte token:
+
+```bash
+cargo run -p deepbook-gateway --bin ouch-gateway -- \
+  --bind 127.0.0.1:9880 --driver-dir /dev/shm/aeron --seats seats.toml
+```
+
+Every command travels in an 8-byte seat envelope; the service assigns
+`seat_seq` in log order and keeps a protocol-neutral per-seat outbox (8 MiB
+per seat, 128 MiB across all seats) until the gateway's journal has durably
+acknowledged the range (`AckSeat` follows the journal's sync policy, never a
+page-cache write). A second login of the same seat fences the first by epoch,
+across gateways as well as within one. An overflowed or lost journal resyncs
+the seat from the account's resting orders: FIX renders the synthetic state
+as an `ExecutionReport` with `ExecType=D` and `58=RESYNC`, DeepOUCH as an
+`OrderAccepted`. DeepOUCH/1.0 is 14 fixed-width little-endian messages over
+TCP with `TCP_NODELAY`; it is plaintext and belongs inside a colocation
+private network or a dedicated VPC/private link, not on the public internet.
+The wire tables, budgets and fault-injection matrix are in ADR 0012.
+
+Snapshots are `DBS3`: the unchanged `DBS2` engine record nested under the seat
+state (pins, epochs, generations, outbox contents), and `DBS3` still reads the
+legacy bare `DBS1`/`DBS2` and the `MDS1`-prefixed records. The ignored
+cross-gateway e2e, `a_fix_maker_and_an_ouch_taker_meet_across_two_gateways`,
+rests a FIX order and crosses it from an OUCH seat.
 
 ## Benchmark (M5)
 
@@ -323,6 +389,36 @@ binary digests, and `bench.sh` refuses binaries that are not the pinned revision
 (`docs/deps.md`). The WSL2 numbers in earlier versions of this section are
 superseded.
 
+### DeepOUCH and the FIX-vs-OUCH ABBA (M7)
+
+`ouch-bench` is the DeepOUCH open-loop client; it shares the absolute-time
+scheduler and the histogram with `fix-bench` (t0 when the frame is queued for
+the socket, t1 at the first report for its `cl_ord_id`):
+
+```bash
+cargo run --release -p deepbook-bench --bin ouch-bench -- \
+  --connect 127.0.0.1:9880 --seat 1 --token <64 hex> \
+  --rate 5000 --samples 20000 --warmup 2000
+```
+
+`deploy/protocol-abba.sh` runs the pre-registered comparison against an
+already-running stack (one cluster, one container, `fix-gateway --seats` and
+`ouch-gateway --seats`): FIX → OUCH → OUCH → FIX, one JSON per arm, the
+FIX/FIX noise floor, and `--fix-cpus`/`--ouch-cpus` to pin each client.
+
+On the single-host e2e rig at 5 000 orders/s (20 000 samples) OUCH's p50 was
+245 µs against FIX's 309–312 µs, **21% lower**; p99 was 3.4% worse and
+`E[X | X < p99]` 5.7% lower. The p50 clears twice the FIX-vs-FIX noise floor
+(0.86%), but the preregistered `E[X]`/p99 gate is **not met**: at this point
+the protocol gain is diluted by the cluster, the event loop and the client's
+own cost. At 2 000 orders/s the arms are inside the noise floor. At 10 000
+orders/s the single-host stack tops out at about 7.8k orders/s with a ~0.11 s
+p50 — a capacity result, not a protocol measurement; pinning the processes
+and the multi-host run are the next capacity steps.
+
+These are single-host e2e numbers from 2026-11-28, not the bench machine's
+numbers above: different topology, separate binaries and no market data.
+
 ### Dashboard and Grafana
 
 The engine publishes its `BookUpdate`/`Trade` stream on the same deepmsg
@@ -389,21 +485,30 @@ cargo test -p deepbook-engine-core
 ```
 
 `engine-core` is a pure state machine: the only ordering input is the log
-position, and every output is an event. It implements price-time matching with
-a slab and FIFO price levels, limit and market orders, DAY/GTC/IOC/FOK,
-cancel/replace (a same-price size reduction keeps queue priority), post-only,
-self-trade prevention (off, cancel resting, or reject taker), the common
-pre-trade limits, a bounded duplicate-`ClOrdID` window and end-of-day expiry
-of resting DAY orders (a logged `ExpireDayOrders` command offered by the
-cluster service at UTC midnight). A retry of an accepted order replays its
-original acknowledgement instead of rejecting it.
+position, and every output is an event. Price-time matching runs over a slab
+and a **price band with a three-level radix-64 bitmap** (ADR 0011): each side
+is a contiguous `Box<[PriceLevel]>` over a 262,144-tick band (4 MiB per side)
+plus `l0`/`l1`/`l2` words, so the best price is three `tzcnt`/`lzcnt`s and
+opening a new level is an array write and a bit set. An order priced outside
+the band still rests, in a cold `BTreeMap` (`outlier_inserts` counts the one
+allocating path). When the last trade comes within 16,384 ticks of an edge,
+or leaves the band, the base moves once, aligned to 65,536 ticks, and is
+persisted in the engine snapshot (v3). It implements limit and market orders,
+DAY/GTC/IOC/FOK, cancel/replace (a same-price size reduction keeps queue
+priority), post-only, self-trade prevention (off, cancel resting, or reject
+taker), the common pre-trade limits, a bounded duplicate-`ClOrdID` window and
+end-of-day expiry of resting DAY orders (a logged `ExpireDayOrders` command
+offered by the cluster service at UTC midnight). A retry of an accepted order
+replays its original acknowledgement instead of rejecting it.
 
 The acceptance tests are in the crate:
 
 - `tests/differential.rs` runs proptest command streams through the slab engine
   and a naive `Vec` oracle, comparing trades and the final book view.
 - `tests/allocation.rs` installs a counting allocator and asserts that
-  matching at an existing level and canceling after warmup allocate **zero**.
+  matching, canceling, opening a brand-new in-band level and rolling the
+  duplicate window allocate **zero** after warmup (out-of-band inserts are the
+  one counted exception).
 - Unit tests cover partial fills, price-time priority, market sweeps, TIF,
   post-only, self-trade, replace priority, risk and replay determinism.
 
@@ -444,17 +549,19 @@ build. ADR 0004 records the channel and recovery semantics.
 
 `engine-core` has `Engine::snapshot()` / `Engine::restore()`:
 the snapshot preserves the slab slots, every slot's generation, the free-list
-order, the levels, the idempotency window, the DAY/GTC flag, the open-order
-counts and the kill switches. A restored engine has the same book hash and
-produces the same future order ids and events as the engine that wrote the
-snapshot.
+order, the band levels and their base price (schema v3), the idempotency
+window, the DAY/GTC flag, the open-order counts and the kill switches. A
+restored engine has the same book hash and produces the same future order ids
+and events as the engine that wrote the snapshot.
 
-`engine-cluster` has the SBE `DBS2` snapshot record, the `EngineService`
-`ClusteredService` adapter (command/event wire, per-session egress with a
-back-pressure queue, chunked snapshot write and restore) and the
-`engine-container` binary. The gateway's cluster client and the process-based
-single-node kill/restart e2e are covered above; ADR 0005 and ADR 0006 record
-the decisions.
+`engine-cluster` has the SBE `DBS2` snapshot record and, since M7, the `DBS3`
+envelope around it (seat pins, epochs, generations and outbox contents), the
+`EngineService` `ClusteredService` adapter (seat envelope command/event wire,
+per-account routing, the per-seat outbox, chunked snapshot write and restore)
+and the `engine-container` binary. `DBS3` still reads the legacy bare
+`DBS1`/`DBS2` and the `MDS1`-prefixed records. The gateway's cluster client
+and the process-based single-node kill/restart e2e are covered above; ADR
+0005, ADR 0006 and ADR 0012 record the decisions.
 
 ## Dependency on deepmsg
 

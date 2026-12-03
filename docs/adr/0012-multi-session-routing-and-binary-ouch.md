@@ -1,6 +1,6 @@
 # ADR 0012: multi-seat routing and the DeepOUCH binary gateway
 
-- Status: **Proposed**
+- Status: **Accepted** — 2026-11-28, implemented by M7
 - Date: 2026-11-27
 - Deciders: project owner
 - Review record: `analysis/deepbook/review-2026-11-27-ouch-adr.md`

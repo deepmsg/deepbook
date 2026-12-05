@@ -96,6 +96,11 @@ pub struct Mapper {
     /// Rows up to here were already acknowledged before this run started;
     /// they are re-derived (the engine needs the events) but not re-written.
     writable: Marks,
+    /// Events before this log position are replayed into the engine and the
+    /// mirror but not projected.
+    from_log_pos: i64,
+    /// Fills the engine produced, projected or not.
+    fills: u64,
 }
 
 impl Mapper {
@@ -130,12 +135,28 @@ impl Mapper {
             ask_sizes: Vec::with_capacity(16),
             last_l2_bucket: i64::MIN,
             writable: Marks::empty(),
+            from_log_pos: i64::MIN,
+            fills: 0,
         }
+    }
+
+    /// Fills the engine produced.
+    #[must_use]
+    pub const fn fills(&self) -> u64 {
+        self.fills
     }
 
     /// Suppress rows the previous run already flushed.
     pub fn set_writable(&mut self, marks: Marks) {
         self.writable = marks;
+    }
+
+    /// Do not project events before this log position.
+    ///
+    /// The engine still applies them: `--from` trims the projection, not the
+    /// state.
+    pub fn set_from_log_pos(&mut self, log_pos: i64) {
+        self.from_log_pos = log_pos;
     }
 
     /// Project one engine event, whose command timestamp is `ts_ns`.
@@ -153,8 +174,12 @@ impl Mapper {
         ts_ns: i64,
         event: &Event,
     ) -> Result<(), MapperError> {
+        if event.header().log_pos < self.from_log_pos {
+            return Ok(());
+        }
         match event {
             Event::Trade(trade) => {
+                self.fills = self.fills.saturating_add(1);
                 self.write_fill(batcher, ts_ns, trade)?;
                 self.write_market(batcher, service, ts_ns)?;
             }
@@ -187,8 +212,8 @@ impl Mapper {
         buffer
             .table("deepbook_fills")?
             .symbol("symbol", &self.config.symbol)?
-            .symbol("maker_seat", self.seat_name(trade.maker_account))?
-            .symbol("taker_seat", self.seat_name(trade.taker_account))?
+            .symbol_opt("maker_seat", self.seat_name(trade.maker_account))?
+            .symbol_opt("taker_seat", self.seat_name(trade.taker_account))?
             .symbol("aggressor_side", side_name(trade.aggressor_side))?
             .symbol("maker_cl_ord_id", client_id(&trade.maker_cl_ord_id))?
             .symbol("taker_cl_ord_id", client_id(&trade.taker_cl_ord_id))?
@@ -229,16 +254,16 @@ impl Mapper {
             ExecType::Replaced => "REPLACE",
             ExecType::Rejected => "REJECT",
         };
-        let reason = report.reason.map_or("", |reason| reason.as_str());
+        let reason = report.reason.map(|reason| reason.as_str());
         let price_raw = report.last_px.or(report.price).unwrap_or(0);
         let buffer = batcher.buffer();
         buffer
             .table("deepbook_order_events")?
             .symbol("symbol", &self.config.symbol)?
-            .symbol("seat", self.seat_name(report.account))?
-            .symbol("protocol", self.protocol(report.account))?
+            .symbol_opt("seat", self.seat_name(report.account))?
+            .symbol_opt("protocol", self.protocol(report.account))?
             .symbol("event_type", event_type)?
-            .symbol("reject_reason", reason)?
+            .symbol_opt("reject_reason", reason)?
             .symbol("cl_ord_id", client_id(&report.cl_ord_id))?
             .symbol("side", side_name(report.side))?
             .column_i64("log_pos", report.header.log_pos)?
@@ -279,12 +304,12 @@ impl Mapper {
         buffer
             .table("deepbook_order_events")?
             .symbol("symbol", &self.config.symbol)?
-            .symbol("seat", self.seat_name(reject.account))?
-            .symbol("protocol", self.protocol(reject.account))?
+            .symbol_opt("seat", self.seat_name(reject.account))?
+            .symbol_opt("protocol", self.protocol(reject.account))?
             .symbol("event_type", event_type)?
             .symbol("reject_reason", reject.reason.as_str())?
             .symbol("cl_ord_id", client_id(&reject.cl_ord_id))?
-            .symbol("side", "")?
+            .symbol_opt("side", None::<&str>)?
             .column_i64("log_pos", reject.header.log_pos)?
             .column_i64("event_seq", i64::from(reject.header.event_seq))?
             .column_i64("account", i64::from(reject.account))?
@@ -399,12 +424,12 @@ impl Mapper {
         Ok(())
     }
 
-    fn seat_name(&self, account: AccountId) -> &str {
-        self.seat_names.get(&account).map_or("", String::as_str)
+    fn seat_name(&self, account: AccountId) -> Option<&str> {
+        self.seat_names.get(&account).map(String::as_str)
     }
 
-    fn protocol(&self, account: AccountId) -> &'static str {
-        self.protocols.get(&account).copied().unwrap_or("")
+    fn protocol(&self, account: AccountId) -> Option<&'static str> {
+        self.protocols.get(&account).copied()
     }
 }
 

@@ -15,8 +15,9 @@ With Docker:
 Without Docker (this host):
 
     mkdir -p /tmp/questdb && cd /tmp/questdb
-    curl -LO https://repo1.maven.org/maven2/org/questdb/questdb/10.2.0/questdb-10.2.0.jar
-    java -p questdb-10.2.0.jar -m io.questdb/io.questdb.ServerMain -d /tmp/questdb/root
+    curl -LO https://github.com/questdb/questdb/releases/download/10.2.0/questdb-10.2.0-no-jre-bin.tar.gz
+    tar xzf questdb-10.2.0-no-jre-bin.tar.gz
+    ./questdb-10.2.0/bin/questdb.sh start -d /tmp/questdb/root
 
 Then create the tables **before the first replay**:
 
@@ -31,7 +32,9 @@ and replay:
       --checkpoint <somewhere>/sink.checkpoint
 
 Without `--questdb` the sink is a dry run: it encodes every row and sends
-nothing.
+nothing. `--from` trims the *projection* only: the engine still replays the log
+from genesis, because a command must be applied to the state the previous
+commands built.
 
 ## What the checkpoint guarantees
 
@@ -49,9 +52,15 @@ point and still assert bit-exact totals.
 ## Boundaries
 
 * **Committed positions only.** A live term's `recording.log` entry has
-  `logPosition = -1` until the term ends, so the sink takes the newest
-  snapshot's position as the bound. A recording that is not provably committed
-  is refused rather than projected speculatively.
+  `logPosition = -1` until the term ends. The sink bounds the newest term by
+  the local CnC `Cluster commit-pos` counter (type 203), falling back to the
+  newest snapshot. If the counter is gone — a restarted driver reinitialises
+  the CnC file — the tail has no provable bound and the run is refused unless
+  the operator passes `--to` (the assertion that the tail was committed).
+* **Snapshot records have a container prefix.** A service snapshot recording
+  starts with `SnapshotMarker(BEGIN)`, the live `ClientSession` records and
+  `SnapshotMarker(END)`; the business's `DBS3` bytes follow END. The sink skips
+  the prefix by SBE header (schema 111, templates 100 and 102).
 * **Snapshot bootstrap and seat bindings.** A `DBS3` snapshot carries the
   engine, `md_seq` and the seat outboxes, but **not** the
   `cluster_session_id -> seat` bindings. A real cluster restart re-establishes

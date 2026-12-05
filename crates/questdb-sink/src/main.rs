@@ -25,6 +25,10 @@ fn main() -> ExitCode {
                 stats.log_pos,
                 stats.md_seq
             );
+            println!(
+                "questdb-sink: fills={} book_hash={:016x} market_sequence={:?}",
+                stats.fills, stats.book_hash, stats.market_sequence
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {

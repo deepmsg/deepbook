@@ -43,6 +43,8 @@ pub struct SinkConfig {
     pub to: Option<i64>,
     /// Incrementals the market-data mirror keeps.
     pub recent_capacity: usize,
+    /// The cluster id the CnC commit-position counter is labelled with.
+    pub cluster_id: u32,
 }
 
 /// The usage text.
@@ -58,7 +60,8 @@ Usage: questdb-sink [options] [-Dname=value ...] [properties file ...]
   --replay-channel CHAN             default aeron:ipc?alias=questdb-sink-replay
   --replay-stream-id N              default 5001
   --recording-id ID                 replay one recording (with --to)
-  --from POS                        first log position
+  --from POS                        do not project events before this position
+                                    (the engine still replays from the start)
   --to POS                          last log position
   --questdb CONF                    QuestDB ingestion configuration; omit for a
                                     dry run that encodes rows and sends nothing
@@ -103,8 +106,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<SinkConfig, Stri
                 .map_err(|error| error.to_string())?;
             continue;
         }
-        let Some((name, value)) = arg.split_once('=') else {
-            return Err(format!("option '{arg}' needs a value: {arg}=VALUE"));
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, value.to_owned()),
+            None => {
+                let Some(value) = args.get(index) else {
+                    return Err(format!("option '{arg}' needs a value: {arg} VALUE"));
+                };
+                index += 1;
+                (arg.as_str(), value.clone())
+            }
         };
         let key = match name {
             "--cluster-dir" => "deepbook.m8.cluster-dir",
@@ -125,7 +135,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<SinkConfig, Stri
             "--symbol" => "deepbook.m8.symbol-name",
             other => return Err(format!("unknown option '{other}'\n\n{USAGE}")),
         };
-        properties.put(key, value.to_owned());
+        properties.put(key, value);
     }
 
     let cluster_dir = required(&properties, "deepbook.m8.cluster-dir")?;
@@ -193,6 +203,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<SinkConfig, Stri
         from: optional_number(&properties, "deepbook.m8.from")?,
         to: optional_number(&properties, "deepbook.m8.to")?,
         recent_capacity,
+        cluster_id: number(&properties, "deepbook.m8.cluster-id", 0_u32)?,
     })
 }
 

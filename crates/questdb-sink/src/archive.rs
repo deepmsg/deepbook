@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use deepmsg_archive::client::proxy::ReplayParams;
@@ -19,8 +20,24 @@ use deepmsg_cluster_service::log_adapter::{BoundedLogAdapter, LogHandler};
 
 /// How long the replay's image may take to appear.
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `SnapshotMarker(100)` in the cluster schema.
+const SNAPSHOT_MARKER_TEMPLATE: u16 = deepmsg_codec_cluster::snapshot_marker_codec::SBE_TEMPLATE_ID;
+/// `ClientSession(102)` in the cluster schema.
+const CLIENT_SESSION_TEMPLATE: u16 = deepmsg_codec_cluster::client_session_codec::SBE_TEMPLATE_ID;
 /// How long a bounded replay may take before it is treated as stuck.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The next replay stream id. Two replays in one process — the two segments of
+/// one log, or two tests running at once — must not share a stream, or each
+/// subscription's first image can be the other's.
+static NEXT_STREAM_ID: AtomicI32 = AtomicI32::new(0);
+
+/// The stream this replay publishes on.
+fn take_stream_id(config: &ArchiveConfig) -> i32 {
+    let offset = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    config.replay_stream_id.saturating_add(offset)
+}
 
 /// Where the archive is and how to ask it for data.
 #[derive(Clone, Debug)]
@@ -134,7 +151,7 @@ pub fn replay_recording(
             &mut client,
             recording_id,
             &config.replay_channel,
-            config.replay_stream_id,
+            take_stream_id(config),
             &ReplayParams {
                 position: from,
                 length,
@@ -170,6 +187,96 @@ pub fn replay_recording(
             if Instant::now() > deadline {
                 return Err(ReplayError::Timeout(format!(
                     "the replay of {recording_id} never reached {to_position}"
+                )));
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+}
+
+/// Read a whole stopped recording's payloads, concatenated.
+///
+/// The snapshot recording is a stream of chunks of one byte record; the
+/// caller wants the record, not the chunks. `length = -2` is the archive's
+/// "replay all of it and stop" (`REPLAY_ALL_AND_STOP`), and the replay ends
+/// when the image reaches the recording's stop.
+///
+/// # Errors
+///
+/// [`ReplayError`] for the driver, the archive, a timeout, or a frame that
+/// cannot be copied.
+pub fn read_recording(config: &ArchiveConfig, recording_id: i64) -> Result<Vec<u8>, ReplayError> {
+    let mut client = Client::connect(&config.aeron_dir)
+        .map_err(|error| ReplayError::Client(error.to_string()))?;
+    let context = config.context();
+    let mut archive = Archive::connect(
+        &context,
+        &mut client,
+        &mut NoCredentials,
+        Handlers::default(),
+    )
+    .map_err(|error| ReplayError::Archive(error.to_string()))?;
+
+    let subscription = archive
+        .replay(
+            &mut client,
+            recording_id,
+            &config.replay_channel,
+            take_stream_id(config),
+            &ReplayParams {
+                position: -1,
+                length: -2,
+                ..ReplayParams::default()
+            },
+        )
+        .map_err(|error| ReplayError::Archive(error.to_string()))?;
+
+    let mut image = wait_for_image(&mut client, subscription)?;
+    let mut bytes = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
+    // The service container's snapshot recording is a record stream, not the
+    // business's bytes alone: `SnapshotMarker(BEGIN)` (100), one `ClientSession`
+    // (102) per live session, then `SnapshotMarker(END)`. The business's own
+    // records follow END. A consumer that concatenates everything gets the
+    // container's prefix in front of `DBS3`.
+    let mut markers = 0_u32;
+    let mut collecting = false;
+    let deadline = Instant::now() + REPLAY_TIMEOUT;
+    loop {
+        client.poll();
+        let read = image.poll(256, |fragment| {
+            let length = fragment.payload_length();
+            scratch.resize(length, 0);
+            if fragment.copy_payload(&mut scratch).is_none() {
+                return;
+            }
+            if !collecting && scratch.len() >= 8 {
+                let template = u16::from_le_bytes([scratch[2], scratch[3]]);
+                let schema = u16::from_le_bytes([scratch[4], scratch[5]]);
+                if schema == deepmsg_codec_cluster::SBE_SCHEMA_ID
+                    && (template == SNAPSHOT_MARKER_TEMPLATE || template == CLIENT_SESSION_TEMPLATE)
+                {
+                    if template == SNAPSHOT_MARKER_TEMPLATE {
+                        markers = markers.saturating_add(1);
+                        // BEGIN (0) then END (2); the records after END are
+                        // the business's.
+                        collecting = markers >= 2;
+                    }
+                    return;
+                }
+            }
+            // A recording with no container prefix starts with the business's
+            // own bytes; start collecting at the first one.
+            collecting = true;
+            bytes.extend_from_slice(&scratch);
+        });
+        if image.is_end_of_stream().unwrap_or(false) || image.is_closed() {
+            return Ok(bytes);
+        }
+        if read == 0 {
+            if Instant::now() > deadline {
+                return Err(ReplayError::Timeout(format!(
+                    "recording {recording_id} never reached its stop"
                 )));
             }
             std::thread::sleep(Duration::from_micros(50));

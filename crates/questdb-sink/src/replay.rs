@@ -168,25 +168,53 @@ pub struct Segment {
 pub fn plan(
     entries: &[Entry],
     service_id: i32,
-    from: Option<i64>,
+    _from: Option<i64>,
     to: Option<i64>,
+    commit: Option<i64>,
 ) -> Result<Vec<Segment>, String> {
     let terms = recording_log::terms(entries);
     if terms.is_empty() {
         return Err("recording.log has no TERM entry".to_owned());
     }
+    // The engine is replayed from genesis, so the earliest term must be the
+    // first one. A log whose history was truncated cannot supply the state
+    // base; starting mid-history would apply commands to an empty engine.
+    if terms[0].term_base_log_position > 0 {
+        return Err(format!(
+            "the earliest recorded term starts at log position {}; the sink replays \
+             the engine from genesis (a snapshot bootstrap is not implemented), so \
+             this log cannot be replayed",
+            terms[0].term_base_log_position
+        ));
+    }
     let snapshot = recording_log::latest_snapshot(entries, service_id);
     let mut segments = Vec::new();
     for (index, term) in terms.iter().enumerate() {
+        // A term that begins at or after the requested end contributes
+        // nothing; it must not be asked for a committed bound it never needed.
+        if to.is_some_and(|to| to <= term.term_base_log_position) {
+            continue;
+        }
         let committed = if let Some(next) = terms.get(index + 1) {
             Some(next.term_base_log_position)
-        } else if term.log_position != recording_log::NULL_POSITION {
-            Some(term.log_position)
         } else {
-            snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.log_position)
-                .filter(|position| *position > term.term_base_log_position)
+            // The newest term has no successor. Every one of these is a known
+            // committed position; the greatest gives the most history without
+            // crossing the commit line.
+            [
+                (term.log_position != recording_log::NULL_POSITION).then_some(term.log_position),
+                commit,
+                snapshot.as_ref().map(|snapshot| snapshot.log_position),
+                // An operator who passes `--to` is asserting the bound; it is
+                // the only way to replay a tail whose commit record the
+                // archive cannot see (a single-member cluster, a crashed
+                // driver). Without one, an unbounded newest term is refused.
+                to,
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|position| *position > term.term_base_log_position)
+            .max()
         };
         let Some(committed) = committed else {
             return Err(format!(
@@ -195,11 +223,10 @@ pub fn plan(
                 term.leadership_term_id, term.recording_id
             ));
         };
-        let mut start = term.term_base_log_position;
+        // `from` is a *projection* bound, applied by the mapper; the replay
+        // itself must start at the term base so the engine sees every command.
+        let start = term.term_base_log_position;
         let mut end = committed;
-        if let Some(from) = from {
-            start = start.max(from);
-        }
         if let Some(to) = to {
             end = end.min(to);
         }
@@ -245,7 +272,7 @@ mod tests {
             entry(7, 1, 0, -1, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_TERM),
             entry(9, 2, 500, 900, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_TERM),
         ];
-        let segments = plan(&entries, 0, None, None).expect("plan");
+        let segments = plan(&entries, 0, None, None, None).expect("plan");
         assert_eq!(
             segments,
             vec![
@@ -269,7 +296,7 @@ mod tests {
             entry(7, 1, 0, -1, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_TERM),
             entry(8, 1, 0, 700, 0, ENTRY_TYPE_SNAPSHOT),
         ];
-        let segments = plan(&entries, 0, None, None).expect("plan");
+        let segments = plan(&entries, 0, None, None, None).expect("plan");
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].to, 700);
     }
@@ -284,22 +311,43 @@ mod tests {
             CONSENSUS_MODULE_SERVICE_ID,
             ENTRY_TYPE_TERM,
         )];
-        assert!(plan(&entries, 0, None, None).is_err());
+        assert!(plan(&entries, 0, None, None, None).is_err());
     }
 
     #[test]
-    fn global_bounds_clip_the_segments() {
+    fn the_commit_counter_bounds_a_live_term() {
+        let entries = vec![entry(
+            7,
+            1,
+            0,
+            -1,
+            CONSENSUS_MODULE_SERVICE_ID,
+            ENTRY_TYPE_TERM,
+        )];
+        let segments = plan(&entries, 0, None, None, Some(420)).expect("plan");
+        assert_eq!(
+            segments,
+            vec![Segment {
+                recording_id: 7,
+                from: 0,
+                to: 420
+            }]
+        );
+    }
+
+    #[test]
+    fn the_global_end_clips_the_segments() {
         let entries = vec![
             entry(7, 1, 0, -1, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_TERM),
             entry(9, 2, 500, 900, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_TERM),
         ];
-        let segments = plan(&entries, 0, Some(100), Some(600)).expect("plan");
+        let segments = plan(&entries, 0, Some(100), Some(600), None).expect("plan");
         assert_eq!(
             segments,
             vec![
                 Segment {
                     recording_id: 7,
-                    from: 100,
+                    from: 0,
                     to: 500
                 },
                 Segment {

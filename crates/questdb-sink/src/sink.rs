@@ -1,10 +1,12 @@
 //! One run: plan the log, replay it, project it.
 
 use deepbook_engine_cluster::EngineService;
+use deepbook_types::Seq;
 
 use crate::archive;
 use crate::batcher::{Batcher, Destination};
 use crate::checkpoint::{Checkpoint, Marks};
+use crate::cnc;
 use crate::config::SinkConfig;
 use crate::mapper::Mapper;
 use crate::recording_log::{self, FILENAME};
@@ -27,6 +29,12 @@ pub struct Stats {
     pub log_pos: i64,
     /// The last acknowledged market-data sequence.
     pub md_seq: u64,
+    /// The engine's book hash after the replay.
+    pub book_hash: u64,
+    /// The market-data sequence the mirror reached.
+    pub market_sequence: Option<Seq>,
+    /// Fills the engine produced.
+    pub fills: u64,
 }
 
 /// Run the sink.
@@ -47,11 +55,18 @@ pub fn run(config: SinkConfig) -> Result<Stats, String> {
                 .ok_or_else(|| "--recording-id needs --to (the committed position)".to_owned())?;
             vec![Segment {
                 recording_id,
-                from: config.from.unwrap_or(-1),
+                // The recording's start; the engine must see every command.
+                from: -1,
                 to,
             }]
         }
-        None => replay::plan(&entries, 0, config.from, config.to)?,
+        None => replay::plan(
+            &entries,
+            0,
+            config.from,
+            config.to,
+            cnc::commit_position(&config.archive.aeron_dir, config.cluster_id),
+        )?,
     };
     if segments.is_empty() {
         return Err("nothing to replay: no committed position in range".to_owned());
@@ -68,6 +83,7 @@ pub fn run(config: SinkConfig) -> Result<Stats, String> {
         .map_or_else(Marks::empty, Checkpoint::marks);
     let mut batcher = Batcher::new(&config.batch, checkpoint)?;
 
+    let from = config.from;
     let mut service = EngineService::with_market_tracking(config.engine, config.recent_capacity);
     if let Some(registry) = config.seats.clone() {
         service = service
@@ -77,6 +93,9 @@ pub fn run(config: SinkConfig) -> Result<Stats, String> {
     let seats = config.seats.unwrap_or_default();
     let mut mapper = Mapper::new(config.mapper, &seats);
     mapper.set_writable(writable);
+    if let Some(from) = from {
+        mapper.set_from_log_pos(from);
+    }
 
     let mut handler = ReplayHandler::new(&mut service, &mut mapper, &mut batcher);
     for segment in &segments {
@@ -94,6 +113,9 @@ pub fn run(config: SinkConfig) -> Result<Stats, String> {
     handler.finish()?;
     drop(handler);
 
+    let book_hash = service.book_hash();
+    let market_sequence = service.market_sequence();
+    let fills = mapper.fills();
     let marks = batcher.flushed();
     Ok(Stats {
         messages,
@@ -103,5 +125,30 @@ pub fn run(config: SinkConfig) -> Result<Stats, String> {
         destination: batcher.destination(),
         log_pos: marks.log_pos,
         md_seq: marks.md_seq,
+        book_hash,
+        market_sequence,
+        fills,
     })
+}
+
+/// The newest service snapshot, and the log position it was taken at.
+///
+/// The snapshot recording holds the `DBS3` record as a stream of chunks; this
+/// concatenates them. `None` when `recording.log` has no snapshot for the
+/// service.
+///
+/// # Errors
+///
+/// The recording log cannot be read, or the recording cannot be replayed.
+pub fn load_snapshot(config: &SinkConfig) -> Result<Option<(Vec<u8>, i64)>, String> {
+    const SERVICE_ID: i32 = 0;
+    let path = config.cluster_dir.join(FILENAME);
+    let entries =
+        recording_log::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let Some(snapshot) = recording_log::latest_snapshot(&entries, SERVICE_ID) else {
+        return Ok(None);
+    };
+    let bytes = archive::read_recording(&config.archive, snapshot.recording_id)
+        .map_err(|error| error.to_string())?;
+    Ok(Some((bytes, snapshot.log_position)))
 }

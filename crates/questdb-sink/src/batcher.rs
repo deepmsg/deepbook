@@ -90,10 +90,30 @@ impl Batcher {
     ///
     /// The QuestDB configuration string is invalid.
     pub fn new(config: &BatchConfig, checkpoint: Option<Checkpoint>) -> Result<Self, String> {
-        let sender = match &config.questdb {
-            None => None,
+        let (sender, protocol) = match &config.questdb {
+            None => (None, ProtocolVersion::V2),
             Some(conf) => {
-                Some(Sender::from_conf(conf).map_err(|error| format!("questdb config: {error}"))?)
+                // The checkpoint is advanced on a flush the *server* answered.
+                // Only HTTP ILP answers per batch; TCP streams and UDP do not,
+                // so those transports would make the checkpoint a guess.
+                let trimmed = conf.trim_start();
+                if !(trimmed.starts_with("http::") || trimmed.starts_with("https::")) {
+                    return Err(
+                        "the QuestDB configuration must use http:: or https:: so a flush is \
+                         acknowledged per batch"
+                            .to_owned(),
+                    );
+                }
+                let sender =
+                    Sender::from_conf(conf).map_err(|error| format!("questdb config: {error}"))?;
+                let protocol = sender.protocol_version();
+                if protocol == ProtocolVersion::V1 {
+                    return Err(
+                        "the QuestDB server negotiated ILP v1; arrays need protocol_version=2"
+                            .to_owned(),
+                    );
+                }
+                (Some(sender), protocol)
             }
         };
         let flushed = checkpoint
@@ -101,11 +121,7 @@ impl Batcher {
             .map_or_else(Marks::empty, Checkpoint::marks);
         Ok(Self {
             sender,
-            buffer: Buffer::with_init_capacity_and_max_name_len(
-                ProtocolVersion::V2,
-                256 * 1024,
-                127,
-            ),
+            buffer: Buffer::with_init_capacity_and_max_name_len(protocol, 256 * 1024, 127),
             rows: 0,
             max_rows: config.batch_rows.max(1),
             flush_interval: config.flush_interval,

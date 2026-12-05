@@ -10,6 +10,7 @@
 pub mod archive;
 pub mod batcher;
 pub mod checkpoint;
+pub mod cnc;
 pub mod config;
 pub mod mapper;
 pub mod recording_log;

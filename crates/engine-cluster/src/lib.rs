@@ -7,6 +7,7 @@
 //! `deepbook-gateway`'s `ClusterEngine` (ADR 0006).
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod envelope;
 pub mod metrics;
 pub mod obs;

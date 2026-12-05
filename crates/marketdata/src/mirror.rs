@@ -97,6 +97,47 @@ impl MirrorBook {
         self.asks.first_key_value().map(|(price, _)| *price)
     }
 
+    /// The best bid with its quantity.
+    #[must_use]
+    pub fn best_bid_level(&self) -> Option<Level> {
+        self.bids.last_key_value().map(|(price, qty)| Level {
+            price: *price,
+            qty: *qty,
+        })
+    }
+
+    /// The best ask with its quantity.
+    #[must_use]
+    pub fn best_ask_level(&self) -> Option<Level> {
+        self.asks.first_key_value().map(|(price, qty)| Level {
+            price: *price,
+            qty: *qty,
+        })
+    }
+
+    /// Copy the top `depth` levels of each side, best first.
+    ///
+    /// The buffers are cleared and keep their capacity, so a caller that reads
+    /// one book per row does not allocate one `Vec` per row.
+    pub fn top_levels(&self, depth: usize, bids: &mut Vec<Level>, asks: &mut Vec<Level>) {
+        bids.clear();
+        asks.clear();
+        bids.extend(
+            self.bids
+                .iter()
+                .rev()
+                .take(depth)
+                .map(|(price, qty)| Level {
+                    price: *price,
+                    qty: *qty,
+                }),
+        );
+        asks.extend(self.asks.iter().take(depth).map(|(price, qty)| Level {
+            price: *price,
+            qty: *qty,
+        }));
+    }
+
     /// The quantity at a level.
     #[must_use]
     pub fn qty_at(&self, side: Side, price: Price) -> Qty {

@@ -84,7 +84,9 @@ pub struct MarketDataConfig {
 /// The market-data half of the service, when it is enabled.
 struct MarketDataState {
     service: MarketDataService,
-    publisher: DeepmsgIncrementalPublisher,
+    /// The transport, when this service publishes. A sink mirrors the stream
+    /// without one: it wants the sequence and the book, not the feed.
+    publisher: Option<DeepmsgIncrementalPublisher>,
     /// The latest snapshot, read by the recovery-responder thread.
     snapshot: Arc<Mutex<Snapshot>>,
     recent_capacity: usize,
@@ -143,6 +145,20 @@ pub struct EngineService {
     sessions: Vec<SessionId>,
     /// Whether a day-expiry timer is armed.
     expiry_scheduled: bool,
+    /// The event buffer one command fills.
+    ///
+    /// Reused across commands (`mem::take` around the call, because the engine
+    /// needs it while `self` is borrowed for its sink) so a steady-state
+    /// command does not allocate a fresh `Vec`. The `Vec<Event>` the public
+    /// `apply` answers with is still made per call; only the callback path
+    /// reuses this one.
+    scratch_events: Vec<Event>,
+    /// Whether this service is a replay mirror (the M8 sink).
+    ///
+    /// A replay still runs the engine and the market-data mirror, but it must
+    /// not build egress: the outboxes are a transport queue, and a mirror has
+    /// no session to drain them.
+    replaying: bool,
     /// The cumulative numbers the container's log tick reads.
     metrics: Arc<EngineMetrics>,
     /// When the book's shape was last read for the metrics page. The book is
@@ -191,6 +207,8 @@ impl EngineService {
             seat_registry: None,
             sessions: Vec::new(),
             expiry_scheduled: false,
+            scratch_events: Vec::new(),
+            replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
             last_book_refresh: Instant::now(),
         }
@@ -236,7 +254,7 @@ impl EngineService {
             engine: Engine::new(config),
             market_data: Some(MarketDataState {
                 service,
-                publisher,
+                publisher: Some(publisher),
                 snapshot,
                 recent_capacity: market.recent_capacity,
                 incrementals: 0,
@@ -250,6 +268,8 @@ impl EngineService {
             seat_registry: None,
             sessions: Vec::new(),
             expiry_scheduled: false,
+            scratch_events: Vec::new(),
+            replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
             last_book_refresh: Instant::now(),
         })
@@ -276,11 +296,141 @@ impl EngineService {
             seat_registry: None,
             sessions: Vec::new(),
             expiry_scheduled: false,
+            scratch_events: Vec::new(),
+            replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
             last_book_refresh: Instant::now(),
         };
         service.install_seats(seats)?;
         Ok(service)
+    }
+
+    /// A fresh engine that mirrors market data **without publishing it**.
+    ///
+    /// The M8 sink needs the book and the `md_seq` the producer would have
+    /// built, but no deepmsg publication: its destination is QuestDB.
+    #[must_use]
+    pub fn with_market_tracking(config: EngineConfig, recent_capacity: usize) -> Self {
+        let service = MarketDataService::new(MarketServiceConfig {
+            symbol: config.symbol,
+            recent_capacity,
+        });
+        let snapshot = Arc::new(Mutex::new(service.snapshot()));
+        Self {
+            config,
+            engine: Engine::new(config),
+            market_data: Some(MarketDataState {
+                service,
+                publisher: None,
+                snapshot,
+                recent_capacity,
+                incrementals: 0,
+            }),
+            restored_log_pos: -1,
+            pending_egress: HashMap::new(),
+            seats: BTreeMap::new(),
+            seat_accounts: BTreeMap::new(),
+            seat_sessions: BTreeMap::new(),
+            control_egress: VecDeque::new(),
+            seat_registry: None,
+            sessions: Vec::new(),
+            expiry_scheduled: false,
+            scratch_events: Vec::new(),
+            replaying: true,
+            metrics: Arc::new(EngineMetrics::default()),
+            last_book_refresh: Instant::now(),
+        }
+    }
+
+    /// Restore from a snapshot record and keep mirroring market data, without
+    /// publishing it.
+    ///
+    /// The snapshot's `md_seq` continues the mirror; the levels are seeded from
+    /// the restored engine, exactly as the container does on `on_start`.
+    ///
+    /// # Errors
+    ///
+    /// The record is corrupt, or it does not fit the configuration.
+    pub fn from_snapshot_with_market(
+        config: EngineConfig,
+        bytes: &[u8],
+        recent_capacity: usize,
+    ) -> Result<Self, ServiceError> {
+        let (snapshot, market_seq, seats) = decode_service_snapshot(bytes)?;
+        let engine = Engine::restore(config, &snapshot).map_err(ServiceError::Snapshot)?;
+        let market_seq = market_seq.unwrap_or_default();
+        let mut service = MarketDataService::with_sequence(
+            MarketServiceConfig {
+                symbol: config.symbol,
+                recent_capacity,
+            },
+            market_seq,
+        );
+        let restored_book = market_snapshot_from_engine(&engine, market_seq);
+        service
+            .install_snapshot(&restored_book)
+            .map_err(|error| ServiceError::MarketData(error.to_string()))?;
+        let cell = Arc::new(Mutex::new(service.snapshot()));
+        let mut restored = Self {
+            config,
+            engine,
+            market_data: Some(MarketDataState {
+                service,
+                publisher: None,
+                snapshot: cell,
+                recent_capacity,
+                incrementals: 0,
+            }),
+            restored_log_pos: snapshot.last_log_pos,
+            pending_egress: HashMap::new(),
+            seats: BTreeMap::new(),
+            seat_accounts: BTreeMap::new(),
+            seat_sessions: BTreeMap::new(),
+            control_egress: VecDeque::new(),
+            seat_registry: None,
+            sessions: Vec::new(),
+            expiry_scheduled: false,
+            scratch_events: Vec::new(),
+            replaying: true,
+            metrics: Arc::new(EngineMetrics::default()),
+            last_book_refresh: Instant::now(),
+        };
+        restored.install_seats(seats)?;
+        Ok(restored)
+    }
+
+    /// The market-data sequence the mirror has reached, when there is one.
+    #[must_use]
+    pub fn market_sequence(&self) -> Option<Seq> {
+        self.market_data
+            .as_ref()
+            .map(|market| market.service.last_md_seq())
+    }
+
+    /// The best bid without building a snapshot, when there is a mirror.
+    #[must_use]
+    pub fn best_bid(&self) -> Option<Level> {
+        self.market_data.as_ref()?.service.best_bid()
+    }
+
+    /// The best ask without building a snapshot, when there is a mirror.
+    #[must_use]
+    pub fn best_ask(&self) -> Option<Level> {
+        self.market_data.as_ref()?.service.best_ask()
+    }
+
+    /// Copy the top `depth` levels of each side into the caller's buffers.
+    ///
+    /// `false` when market data is not mirrored. The buffers are cleared first
+    /// and keep their capacity across calls.
+    pub fn top_levels(&self, depth: usize, bids: &mut Vec<Level>, asks: &mut Vec<Level>) -> bool {
+        let Some(market) = self.market_data.as_ref() else {
+            bids.clear();
+            asks.clear();
+            return false;
+        };
+        market.service.top_levels(depth, bids, asks);
+        true
     }
 
     /// The live market-data snapshot, when market data is enabled.
@@ -336,11 +486,27 @@ impl EngineService {
     ///
     /// The command record was not understood.
     pub fn apply(&mut self, payload: &[u8], log_pos: LogPos) -> Result<Vec<Event>, ServiceError> {
-        let command = decode_command(payload).map_err(ServiceError::Wire)?;
         let mut events = Vec::new();
-        self.engine.on_command(&command, log_pos, &mut events);
+        self.apply_into(payload, log_pos, &mut events)?;
+        Ok(events)
+    }
+
+    /// Decode and apply one command, appending its events to `events`.
+    ///
+    /// Answers the index this command's events start at. A caller reusing the
+    /// buffer must continue from there: everything below it belongs to an
+    /// earlier command.
+    fn apply_into(
+        &mut self,
+        payload: &[u8],
+        log_pos: LogPos,
+        events: &mut Vec<Event>,
+    ) -> Result<usize, ServiceError> {
+        let command = decode_command(payload).map_err(ServiceError::Wire)?;
+        let start = events.len();
+        self.engine.on_command(&command, log_pos, events);
         self.metrics.note_applied(log_pos);
-        for event in &events {
+        for event in &events[start..] {
             match event {
                 Event::Trade(_) => self.metrics.note_filled(),
                 Event::CancelReject(_) => self.metrics.note_rejected(),
@@ -351,7 +517,78 @@ impl EngineService {
             }
         }
         self.refresh_book_metrics(false);
-        Ok(events)
+        Ok(start)
+    }
+
+    /// Replay the log's `SessionOpenEvent` for `session`.
+    ///
+    /// The state-machine half of [`ClusteredService::on_session_open`]: the
+    /// container's session table is what makes a log frame count as a session
+    /// message, so a replay mirror needs the same set.
+    pub fn replay_session_open(&mut self, session: SessionId) {
+        if !self.sessions.contains(&session) {
+            self.sessions.push(session);
+        }
+    }
+
+    /// Replay the log's `SessionCloseEvent` for `session`.
+    ///
+    /// Drops the session's queued egress (none, in replay) and every seat it
+    /// owned, exactly as [`ClusteredService::on_session_close`] does.
+    pub fn replay_session_close(&mut self, session: SessionId) {
+        self.pending_egress.remove(&session);
+        self.control_egress.retain(|(target, _)| *target != session);
+        let unbound: Vec<u16> = self
+            .seat_sessions
+            .iter()
+            .filter(|(_, owner)| **owner == session)
+            .map(|(seat_id, _)| *seat_id)
+            .collect();
+        for seat_id in unbound {
+            self.seat_sessions.remove(&seat_id);
+        }
+        self.sessions.retain(|open| *open != session);
+    }
+
+    /// Replay one committed log message into the state machine.
+    ///
+    /// The M8 sink drives this with the frames of a recorded cluster log. It
+    /// is the state-machine half of [`ClusteredService::on_session_message`]:
+    /// same session gating, same engine apply, same market-data advance; no
+    /// egress, no timer and no cluster handle.
+    ///
+    /// `cluster_session_id` is the id from the log frame. The message only
+    /// counts as a session message when that session is open, which is what
+    /// the container's `sessions.get(id).map(SessionId)` decides.
+    ///
+    /// The command's events are appended to `events_out`. The caller clears it
+    /// between messages; the buffer keeps its capacity.
+    ///
+    /// # Errors
+    ///
+    /// The command record was not understood.
+    pub fn replay_message(
+        &mut self,
+        cluster_session_id: i64,
+        log_pos: LogPos,
+        payload: &[u8],
+        events_out: &mut Vec<Event>,
+    ) -> Result<(), ServiceError> {
+        let session = SessionId(cluster_session_id);
+        let session = self.sessions.contains(&session).then_some(session);
+        if payload.first() == Some(&crate::envelope::MAGIC) {
+            if let Some(session) = session
+                && let Ok(ingress) = Ingress::decode(payload)
+            {
+                self.handle_ingress(session, log_pos, ingress, events_out);
+            }
+            return Ok(());
+        }
+        let start = self.apply_into(payload, log_pos, events_out)?;
+        if !self.replaying {
+            self.advance_market_data(&events_out[start..]);
+        }
+        Ok(())
     }
 
     /// Restore the pinned seats from a `DBS3` record.
@@ -376,10 +613,16 @@ impl EngineService {
     /// Apply one service envelope (ADR 0012). Decode errors are logged and
     /// dropped: a trusted gateway sending a corrupt envelope must not take the
     /// cluster service down.
-    fn handle_ingress(&mut self, session: SessionId, log_pos: LogPos, ingress: Ingress<'_>) {
+    fn handle_ingress(
+        &mut self,
+        session: SessionId,
+        log_pos: LogPos,
+        ingress: Ingress<'_>,
+        events: &mut Vec<Event>,
+    ) {
         match ingress {
             Ingress::BindSeat(message) => self.bind_seat(session, log_pos, message),
-            Ingress::SeatCommand(message) => self.seat_command(session, log_pos, message),
+            Ingress::SeatCommand(message) => self.seat_command(session, log_pos, message, events),
             Ingress::AckSeat(message) => self.ack_seat(session, message),
             Ingress::RejectMalformed(message) => self.reject_malformed(session, message),
             Ingress::UnbindSeat(message) => self.unbind_seat(session, message),
@@ -408,25 +651,25 @@ impl EngineService {
                 Some(_) => {}
             }
         }
-        if let Some(owner) = self.seat_accounts.get(&message.account_id).copied() {
-            if owner != message.seat_id {
-                self.reject_bind(
-                    session,
-                    message.seat_id,
-                    bind_reject_reason::ACCOUNT_CONFLICT,
-                );
-                return;
-            }
+        if let Some(owner) = self.seat_accounts.get(&message.account_id).copied()
+            && owner != message.seat_id
+        {
+            self.reject_bind(
+                session,
+                message.seat_id,
+                bind_reject_reason::ACCOUNT_CONFLICT,
+            );
+            return;
         }
-        if let Some(existing) = self.seats.get(&message.seat_id) {
-            if existing.account_id() != message.account_id {
-                self.reject_bind(
-                    session,
-                    message.seat_id,
-                    bind_reject_reason::ACCOUNT_CONFLICT,
-                );
-                return;
-            }
+        if let Some(existing) = self.seats.get(&message.seat_id)
+            && existing.account_id() != message.account_id
+        {
+            self.reject_bind(
+                session,
+                message.seat_id,
+                bind_reject_reason::ACCOUNT_CONFLICT,
+            );
+            return;
         }
 
         let resync = self
@@ -525,17 +768,17 @@ impl EngineService {
             "engine: seat {} bind epoch {} resync {} replay {} next {}",
             message.seat_id, epoch, resync, replay_from, next_seq
         );
-        if let Some(previous) = previous_session {
-            if previous != session {
-                self.queue_control(
-                    previous,
-                    Egress::FenceEvicted(FenceEvicted {
-                        seat_id: message.seat_id,
-                        new_epoch: epoch,
-                        reason: fence_reason::SUPERSEDED,
-                    }),
-                );
-            }
+        if let Some(previous) = previous_session
+            && previous != session
+        {
+            self.queue_control(
+                previous,
+                Egress::FenceEvicted(FenceEvicted {
+                    seat_id: message.seat_id,
+                    new_epoch: epoch,
+                    reason: fence_reason::SUPERSEDED,
+                }),
+            );
         }
         self.queue_control(
             session,
@@ -550,7 +793,13 @@ impl EngineService {
         );
     }
 
-    fn seat_command(&mut self, session: SessionId, log_pos: LogPos, message: SeatCommand<'_>) {
+    fn seat_command(
+        &mut self,
+        session: SessionId,
+        log_pos: LogPos,
+        message: SeatCommand<'_>,
+        events: &mut Vec<Event>,
+    ) {
         let Some(seat) = self.seats.get(&message.seat_id) else {
             return;
         };
@@ -574,21 +823,27 @@ impl EngineService {
             );
             return;
         }
-        let events = match self.apply(message.command, log_pos) {
-            Ok(events) => events,
+        let start = match self.apply_into(message.command, log_pos, events) {
+            Ok(start) => start,
             Err(error) => {
                 eprintln!("engine: seat {} command: {error}", message.seat_id);
                 return;
             }
         };
-        self.publish_market_data(&events);
-        self.route_events(&events, Some(&command));
+        let produced = &events[start..];
+        if !self.replaying {
+            self.advance_market_data(produced);
+        }
+        self.route_events(produced, Some(&command));
     }
 
     /// Route order-state events to the seat that owns each account. One
     /// command can touch several seats: a taker on seat A fills a maker on
     /// seat B, and both reports must reach their owner.
     fn route_events(&mut self, events: &[Event], command: Option<&Command>) {
+        if self.replaying {
+            return;
+        }
         let mut liquidity: HashMap<OrderId, u8> = HashMap::new();
         for event in events {
             if let Event::Trade(trade) = event {
@@ -689,6 +944,9 @@ impl EngineService {
     }
 
     fn queue_control(&mut self, session: SessionId, message: Egress<'_>) {
+        if self.replaying {
+            return;
+        }
         match message.encode() {
             Ok(frame) => self.control_egress.push_back((session, frame)),
             Err(error) => eprintln!("engine: service egress: {error}"),
@@ -751,13 +1009,21 @@ impl EngineService {
         });
     }
 
-    /// Feed the engine's trades and book updates into the market-data stream
-    /// and answer any pending recovery request.
+    /// Feed the engine's trades and book updates into the market-data mirror,
+    /// and publish them when this service has a transport.
     ///
     /// The offers are best effort: a slow or absent subscriber must not
     /// backpressure the cluster service. A dropped incremental leaves a gap
-    /// that the subscriber repairs through the recovery channel.
-    fn publish_market_data(&mut self, events: &[Event]) {
+    /// that the subscriber repairs through the recovery channel. A service
+    /// with no publisher (the M8 sink) still performs every state change, so
+    /// its `md_seq` and mirror match the producer's.
+    /// Advance the market-data mirror by `events`, publishing when there is a
+    /// transport.
+    ///
+    /// A replay mirror (`replaying`) is not advanced here: the sink calls this
+    /// once per event so it can read the top of book between two updates of
+    /// the same command.
+    pub fn advance_market_data(&mut self, events: &[Event]) {
         let Some(market) = self.market_data.as_mut() else {
             return;
         };
@@ -789,7 +1055,9 @@ impl EngineService {
             match incremental {
                 Ok(incremental) => {
                     *incrementals = incrementals.saturating_add(1);
-                    if let Err(error) = publisher.try_publish_incremental(incremental) {
+                    if let Some(publisher) = publisher.as_mut()
+                        && let Err(error) = publisher.try_publish_incremental(incremental)
+                    {
                         eprintln!("engine: market data publish: {error}");
                     }
                 }
@@ -802,7 +1070,9 @@ impl EngineService {
         }
         if *incrementals >= SNAPSHOT_EVERY {
             *incrementals = 0;
-            if let Err(error) = publisher.try_publish_snapshot(&latest) {
+            if let Some(publisher) = publisher.as_mut()
+                && let Err(error) = publisher.try_publish_snapshot(&latest)
+            {
                 eprintln!("engine: market data snapshot: {error}");
             }
         }
@@ -1006,7 +1276,9 @@ impl ClusteredService for EngineService {
                 if let Ok(mut cell) = market.snapshot.lock() {
                     *cell = snapshot.clone();
                 }
-                if let Err(error) = market.publisher.try_publish_snapshot(&snapshot) {
+                if let Some(publisher) = market.publisher.as_mut()
+                    && let Err(error) = publisher.try_publish_snapshot(&snapshot)
+                {
                     eprintln!("engine: market data snapshot: {error}");
                 }
             }
@@ -1015,7 +1287,9 @@ impl ClusteredService for EngineService {
             if let Ok(mut cell) = market.snapshot.lock() {
                 *cell = snapshot.clone();
             }
-            if let Err(error) = market.publisher.try_publish_snapshot(&snapshot) {
+            if let Some(publisher) = market.publisher.as_mut()
+                && let Err(error) = publisher.try_publish_snapshot(&snapshot)
+            {
                 eprintln!("engine: market data snapshot: {error}");
             }
         }
@@ -1094,7 +1368,13 @@ impl ClusteredService for EngineService {
         if payload.first() == Some(&crate::envelope::MAGIC) {
             if let Some(session) = session {
                 match Ingress::decode(payload) {
-                    Ok(ingress) => self.handle_ingress(session, header.position, ingress),
+                    Ok(ingress) => {
+                        let mut events = std::mem::take(&mut self.scratch_events);
+                        events.clear();
+                        self.handle_ingress(session, header.position, ingress, &mut events);
+                        events.clear();
+                        self.scratch_events = events;
+                    }
                     Err(error) => eprintln!("engine: service envelope: {error}"),
                 }
             }
@@ -1102,21 +1382,32 @@ impl ClusteredService for EngineService {
             return Ok(());
         }
 
-        let events = self.apply(payload, header.position).map_err(container)?;
-        self.publish_market_data(&events);
+        let mut events = std::mem::take(&mut self.scratch_events);
+        events.clear();
+        let start = match self.apply_into(payload, header.position, &mut events) {
+            Ok(start) => start,
+            Err(error) => {
+                self.scratch_events = events;
+                return Err(container(error));
+            }
+        };
+        let produced = &events[start..];
+        self.advance_market_data(produced);
         match session {
-            Some(session) => self.queue_egress(session, &events),
+            Some(session) => self.queue_egress(session, produced),
             // A service-originated command (the day expiry) has no originating
             // session. With seats, route each report to the account's owner;
             // the legacy single-session mode still broadcasts.
             None if self.seats.is_empty() => {
                 let targets = self.sessions.clone();
                 for target in targets {
-                    self.queue_egress(target, &events);
+                    self.queue_egress(target, produced);
                 }
             }
-            None => self.route_events(&events, None),
+            None => self.route_events(produced, None),
         }
+        events.clear();
+        self.scratch_events = events;
         self.flush_egress(cluster);
         Ok(())
     }
@@ -1199,7 +1490,9 @@ impl ClusteredService for EngineService {
             if let Ok(mut cell) = market.snapshot.lock() {
                 *cell = snapshot.clone();
             }
-            if let Err(error) = market.publisher.try_publish_snapshot(&snapshot) {
+            if let Some(publisher) = market.publisher.as_mut()
+                && let Err(error) = publisher.try_publish_snapshot(&snapshot)
+            {
                 eprintln!("engine: market data snapshot: {error}");
             }
         }
@@ -1509,6 +1802,11 @@ mod tests {
         assert!(no_seats.is_empty());
     }
 
+    fn handle(service: &mut EngineService, session: i64, log_pos: LogPos, ingress: Ingress<'_>) {
+        let mut events = Vec::new();
+        service.handle_ingress(SessionId(session), log_pos, ingress, &mut events);
+    }
+
     fn bind(
         service: &mut EngineService,
         session: i64,
@@ -1516,8 +1814,9 @@ mod tests {
         account_id: AccountId,
         last_journal_seq: u64,
     ) {
-        service.handle_ingress(
-            SessionId(session),
+        handle(
+            service,
+            session,
             1,
             Ingress::BindSeat(BindSeat {
                 seat_id,
@@ -1536,8 +1835,9 @@ mod tests {
         command: &Command,
     ) {
         let encoded = encode_command(command);
-        service.handle_ingress(
-            SessionId(session),
+        handle(
+            service,
+            session,
             log_pos,
             Ingress::SeatCommand(SeatCommand {
                 seat_id,
@@ -1617,8 +1917,9 @@ mod tests {
             &limit(1, "S1", Side::Sell, 100, 10),
         );
         let next = service.seats.get(&1).expect("seat").next_seq();
-        service.handle_ingress(
-            SessionId(10),
+        handle(
+            &mut service,
+            10,
             3,
             Ingress::AckSeat(AckSeat {
                 seat_id: 1,
@@ -1713,8 +2014,9 @@ mod tests {
     fn a_malformed_reject_is_a_service_entry() {
         let mut service = EngineService::new(config());
         bind(&mut service, 10, 1, 1, 0);
-        service.handle_ingress(
-            SessionId(10),
+        handle(
+            &mut service,
+            10,
             2,
             Ingress::RejectMalformed(RejectMalformed {
                 seat_id: 1,
@@ -1747,8 +2049,9 @@ mod tests {
             &limit(1, "S1", Side::Sell, 100, 10),
         );
         let entries = service.seats.get(&1).expect("seat").entry_count();
-        service.handle_ingress(
-            SessionId(10),
+        handle(
+            &mut service,
+            10,
             3,
             Ingress::UnbindSeat(UnbindSeat {
                 seat_id: 1,
@@ -1872,5 +2175,126 @@ token = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
             restored.seats.get(&1).expect("seat").snapshot(),
             service.seats.get(&1).expect("seat").snapshot()
         );
+    }
+
+    /// Bind a seat through the replay API, as a recorded log would.
+    fn replay_bind(service: &mut EngineService, session: i64, log_pos: LogPos) {
+        let mut events = Vec::new();
+        service.replay_session_open(SessionId(session));
+        let bind = Ingress::BindSeat(BindSeat {
+            seat_id: 1,
+            account_id: 1,
+            last_journal_seq: 0,
+        })
+        .encode()
+        .expect("bind");
+        service
+            .replay_message(session, log_pos, &bind, &mut events)
+            .expect("replay bind");
+    }
+
+    /// One seat command through the replay API.
+    fn replay_command(
+        service: &mut EngineService,
+        session: i64,
+        log_pos: LogPos,
+        epoch: u64,
+        command: &Command,
+    ) {
+        let encoded = encode_command(command);
+        let seat = Ingress::SeatCommand(SeatCommand {
+            seat_id: 1,
+            epoch,
+            command: &encoded,
+        })
+        .encode()
+        .expect("seat command");
+        let mut events = Vec::new();
+        service
+            .replay_message(session, log_pos, &seat, &mut events)
+            .expect("replay command");
+        // A replay mirror advances the market-data mirror per event, so it can
+        // read the top of book between two updates of one command.
+        for event in &events {
+            service.advance_market_data(std::slice::from_ref(event));
+        }
+    }
+
+    #[test]
+    fn a_replay_gates_by_the_open_session_and_its_seat() {
+        let mut service = EngineService::with_market_tracking(config(), 16);
+        replay_bind(&mut service, 10, 1);
+        let empty = service.book_hash();
+
+        replay_command(&mut service, 10, 2, 1, &limit(1, "S1", Side::Buy, 100, 10));
+        let placed = service.book_hash();
+        assert_ne!(empty, placed, "the bound session's command applied");
+        let sequence = service.market_sequence().expect("sequence");
+        assert!(sequence >= 1, "the book update advanced the mirror");
+
+        // A session that never bound the seat is dropped.
+        replay_command(&mut service, 11, 3, 1, &limit(1, "S2", Side::Buy, 101, 1));
+        assert_eq!(placed, service.book_hash());
+        assert_eq!(sequence, service.market_sequence().expect("sequence"));
+
+        // Closing the owner's session releases the seat; commands stop.
+        service.replay_session_close(SessionId(10));
+        replay_command(&mut service, 10, 4, 1, &limit(1, "S3", Side::Buy, 102, 1));
+        assert_eq!(placed, service.book_hash());
+
+        // A service-originated command has no session and still applies.
+        let bare = encode_command(&limit(1, "S4", Side::Buy, 103, 1));
+        let mut events = Vec::new();
+        service
+            .replay_message(-1, 5, &bare, &mut events)
+            .expect("service command");
+        assert_ne!(placed, service.book_hash());
+    }
+
+    #[test]
+    fn a_snapshot_continues_the_replayed_state() {
+        let mut first = EngineService::with_market_tracking(config(), 16);
+        replay_bind(&mut first, 10, 1);
+        replay_command(&mut first, 10, 2, 1, &limit(1, "S1", Side::Buy, 100, 10));
+        let bytes = first.snapshot_bytes().expect("snapshot");
+
+        let mut second =
+            EngineService::from_snapshot_with_market(config(), &bytes, 16).expect("restore");
+        assert_eq!(first.book_hash(), second.book_hash());
+        assert_eq!(first.market_sequence(), second.market_sequence());
+
+        // The log after the snapshot carries the gateway's rebind, then the
+        // commands. Both services see the same sequence.
+        for (service, base) in [(&mut first, 10_i64), (&mut second, 20_i64)] {
+            let bind = Ingress::BindSeat(BindSeat {
+                seat_id: 1,
+                account_id: 1,
+                last_journal_seq: 0,
+            })
+            .encode()
+            .expect("bind");
+            let mut events = Vec::new();
+            service.replay_session_open(SessionId(10));
+            service
+                .replay_message(10, base + 1, &bind, &mut events)
+                .expect("rebind");
+            let encoded = encode_command(&limit(1, "S2", Side::Sell, 100, 5));
+            let seat = Ingress::SeatCommand(SeatCommand {
+                seat_id: 1,
+                epoch: 2,
+                command: &encoded,
+            })
+            .encode()
+            .expect("seat command");
+            service
+                .replay_message(10, base + 2, &seat, &mut events)
+                .expect("command");
+            for event in &events {
+                service.advance_market_data(std::slice::from_ref(event));
+            }
+        }
+
+        assert_eq!(first.book_hash(), second.book_hash());
+        assert_eq!(first.market_sequence(), second.market_sequence());
     }
 }

@@ -102,15 +102,15 @@ impl RiskConfig {
 
         if let (Some(price), Some(reference)) = (order.price, reference) {
             let distance = (i128::from(price) - i128::from(reference)).abs();
-            if let Some(band) = self.price_band_ticks {
-                if distance > i128::from(band) {
-                    return Err(RejectReason::PriceBand);
-                }
+            if let Some(band) = self.price_band_ticks
+                && distance > i128::from(band)
+            {
+                return Err(RejectReason::PriceBand);
             }
-            if let Some(fat_finger) = self.fat_finger_ticks {
-                if distance > i128::from(fat_finger) {
-                    return Err(RejectReason::FatFinger);
-                }
+            if let Some(fat_finger) = self.fat_finger_ticks
+                && distance > i128::from(fat_finger)
+            {
+                return Err(RejectReason::FatFinger);
             }
         }
 

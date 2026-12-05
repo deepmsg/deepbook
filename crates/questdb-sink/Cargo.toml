@@ -1,0 +1,34 @@
+[package]
+name = "deepbook-questdb-sink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "deepbook: M8 archive tailer projecting the engine's log to QuestDB"
+
+[lints]
+workspace = true
+
+[lib]
+name = "deepbook_questdb_sink"
+path = "src/lib.rs"
+
+[[bin]]
+name = "questdb-sink"
+path = "src/main.rs"
+
+[dependencies]
+deepbook-engine-cluster = { path = "../engine-cluster" }
+deepbook-engine-core = { path = "../engine-core" }
+deepbook-marketdata = { path = "../marketdata" }
+deepbook-types = { path = "../types" }
+deepmsg-archive = { workspace = true }
+deepmsg-client = { workspace = true }
+deepmsg-cluster-common = { workspace = true }
+deepmsg-cluster-service = { workspace = true }
+deepmsg-cnc = { workspace = true }
+deepmsg-codec-cluster = { workspace = true }
+deepmsg-core = { workspace = true }
+crc32c = { workspace = true }
+questdb-rs = { workspace = true }

@@ -74,3 +74,12 @@ monitoring:
 # Regenerate the engine snapshot SBE codec (ADR 0005). Needs a JDK.
 gen-snapshot:
     ./scripts/gen-snapshot-sbe.sh
+
+# M8: create the QuestDB tables (needs a running QuestDB on :9000).
+questdb-schema:
+    curl -G http://localhost:9000/exec --data-urlencode "query=$(cat deploy/questdb/schema.sql)"
+
+# M8: replay a recorded cluster log into QuestDB. Without --questdb=... this is
+# a dry run that encodes every row and sends nothing.
+questdb-replay *args:
+    cargo run -p deepbook-questdb-sink --bin questdb-sink -- {{args}}

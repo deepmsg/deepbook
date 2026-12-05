@@ -532,10 +532,10 @@ impl<J: Journal, S: SequenceStore> Session<J, S> {
                 Ok(vec![reply, Action::Disconnect { reason }])
             }
             SessionMessage::Heartbeat { test_req_id } => {
-                if let Some((expected, _)) = &self.test_request {
-                    if test_req_id.as_deref() == Some(expected.as_str()) {
-                        self.test_request = None;
-                    }
+                if let Some((expected, _)) = &self.test_request
+                    && test_req_id.as_deref() == Some(expected.as_str())
+                {
+                    self.test_request = None;
                 }
                 Ok(Vec::new())
             }

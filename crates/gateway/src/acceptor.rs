@@ -547,12 +547,12 @@ impl<E: Engine> Gateway<E> {
     }
 
     fn drop_connection(&mut self, id: u64) {
-        if let Some(connection) = self.connections.remove(&id) {
-            if connection.announced_open {
-                self.metrics.note_session_close();
-                if let Some(key) = connection.key.as_ref() {
-                    obs::session_close(connection.peer, &key.sender_comp_id, &key.target_comp_id);
-                }
+        if let Some(connection) = self.connections.remove(&id)
+            && connection.announced_open
+        {
+            self.metrics.note_session_close();
+            if let Some(key) = connection.key.as_ref() {
+                obs::session_close(connection.peer, &key.sender_comp_id, &key.target_comp_id);
             }
         }
         self.io.close(id);
@@ -719,19 +719,19 @@ impl<E: Engine> Gateway<E> {
             return;
         }
 
-        if let Some((start, end)) = connection.outbound.chunk() {
-            if start < end {
-                let bytes = &connection.outbound.bytes[start..end];
-                match self.io.submit_write(id, bytes) {
-                    Ok(()) => {
-                        if let Some(connection) = self.connections.get_mut(&id) {
-                            connection.writing = true;
-                        }
+        if let Some((start, end)) = connection.outbound.chunk()
+            && start < end
+        {
+            let bytes = &connection.outbound.bytes[start..end];
+            match self.io.submit_write(id, bytes) {
+                Ok(()) => {
+                    if let Some(connection) = self.connections.get_mut(&id) {
+                        connection.writing = true;
                     }
-                    Err(_) => self.drop_connection(id),
                 }
-                return;
+                Err(_) => self.drop_connection(id),
             }
+            return;
         }
 
         let Some((start, end)) = self

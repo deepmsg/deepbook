@@ -1,0 +1,206 @@
+//! Tailing one log recording through the archive client.
+//!
+//! The replay goes onto a subscription of our own, and the frames are decoded
+//! with the cluster service's own [`BoundedLogAdapter`] — the same adapter the
+//! engine container runs. That is deliberate: it is what makes the replay's
+//! `log_pos` (a fragment position plus its aligned frame length) and its
+//! treatment of control frames, padding and fragmented messages the same as
+//! the container's, rather than a second interpretation of the log format.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use deepmsg_archive::client::proxy::ReplayParams;
+use deepmsg_archive::client::{Archive, ArchiveContext, Handlers, NoCredentials};
+use deepmsg_client::client::Client;
+use deepmsg_cluster_service::ContainerError;
+use deepmsg_cluster_service::log_adapter::{BoundedLogAdapter, LogHandler};
+
+/// How long the replay's image may take to appear.
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a bounded replay may take before it is treated as stuck.
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Where the archive is and how to ask it for data.
+#[derive(Clone, Debug)]
+pub struct ArchiveConfig {
+    /// The media driver's directory.
+    pub aeron_dir: PathBuf,
+    /// The archive's control request channel.
+    pub request_channel: String,
+    /// The archive's control request stream.
+    pub request_stream_id: i32,
+    /// The archive's control response channel.
+    pub response_channel: String,
+    /// The archive's control response stream.
+    pub response_stream_id: i32,
+    /// The channel the replay's frames are published on.
+    pub replay_channel: String,
+    /// The stream the replay's frames are published on.
+    pub replay_stream_id: i32,
+    /// How long a control request may take.
+    pub message_timeout: Duration,
+}
+
+impl ArchiveConfig {
+    /// The context this configuration makes, with the driver named.
+    #[must_use]
+    pub fn context(&self) -> ArchiveContext {
+        let mut context = ArchiveContext::new();
+        context.aeron_dir = self.aeron_dir.display().to_string();
+        context.control_request_channel = Some(self.request_channel.clone());
+        context.control_request_stream_id = self.request_stream_id;
+        context.control_response_channel = Some(self.response_channel.clone());
+        context.control_response_stream_id = self.response_stream_id;
+        context.message_timeout_ns =
+            i64::try_from(self.message_timeout.as_nanos()).unwrap_or(i64::MAX);
+        context
+    }
+}
+
+/// Why a recording could not be replayed.
+#[derive(Debug)]
+pub enum ReplayError {
+    /// The media driver or the subscription failed.
+    Client(String),
+    /// The archive refused or timed out.
+    Archive(String),
+    /// A log frame did not decode.
+    Container(ContainerError),
+    /// The replay's image never appeared, or never ended.
+    Timeout(String),
+}
+
+impl fmt::Display for ReplayError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Client(detail) => write!(formatter, "client: {detail}"),
+            Self::Archive(detail) => write!(formatter, "archive: {detail}"),
+            Self::Container(error) => write!(formatter, "log frame: {error}"),
+            Self::Timeout(detail) => write!(formatter, "timeout: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ReplayError {}
+
+/// Replay `recording_id` from `from_position` up to `to_position`.
+///
+/// Both positions are log positions; the recording of the log publication
+/// preserves them, which is why the sink compares them with the engine's own
+/// `log_pos` at all. `from_position` of `-1` means the recording's start.
+///
+/// The replay stops at `to_position`, which must not exceed what the cluster
+/// has committed. A recording whose stop is reached first ends the wait as
+/// well.
+///
+/// # Errors
+///
+/// [`ReplayError`] for the driver, the archive, a bad frame or a timeout.
+pub fn replay_recording(
+    config: &ArchiveConfig,
+    recording_id: i64,
+    from_position: i64,
+    to_position: i64,
+    handler: &mut dyn LogHandler,
+) -> Result<(), ReplayError> {
+    let mut client = Client::connect(&config.aeron_dir)
+        .map_err(|error| ReplayError::Client(error.to_string()))?;
+    let context = config.context();
+    let mut archive = Archive::connect(
+        &context,
+        &mut client,
+        &mut NoCredentials,
+        Handlers::default(),
+    )
+    .map_err(|error| ReplayError::Archive(error.to_string()))?;
+
+    let start = archive
+        .get_start_position(&mut client, recording_id)
+        .map_err(|error| ReplayError::Archive(error.to_string()))?;
+    let from = if from_position < 0 {
+        start
+    } else {
+        from_position.max(start)
+    };
+    if to_position <= from {
+        return Ok(());
+    }
+    let length = to_position - from;
+
+    let subscription = archive
+        .replay(
+            &mut client,
+            recording_id,
+            &config.replay_channel,
+            config.replay_stream_id,
+            &ReplayParams {
+                position: from,
+                length,
+                ..ReplayParams::default()
+            },
+        )
+        .map_err(|error| ReplayError::Archive(error.to_string()))?;
+
+    let image = wait_for_image(&mut client, subscription)?;
+    let mut adapter = BoundedLogAdapter::new(256);
+    adapter.set_max_log_position(to_position);
+    adapter.set_image(subscription, image);
+
+    let deadline = Instant::now() + REPLAY_TIMEOUT;
+    loop {
+        client.poll();
+        let read = adapter
+            .poll(to_position, handler)
+            .map_err(ReplayError::Container)?;
+
+        // The adapter deliberately does not publish this: a handler may hold
+        // the client. Publish after it returns, as the container does.
+        if let Some(image) = adapter.image()
+            && let Some(counters) = client.counters_writable()
+        {
+            counters.set_value(image.subscriber_position_id(), image.position());
+        }
+
+        if adapter.is_done() {
+            return Ok(());
+        }
+        if read == 0 {
+            if Instant::now() > deadline {
+                return Err(ReplayError::Timeout(format!(
+                    "the replay of {recording_id} never reached {to_position}"
+                )));
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+}
+
+/// Poll the client until the replay's subscription has an image, and take it.
+fn wait_for_image(
+    client: &mut Client,
+    subscription: i64,
+) -> Result<deepmsg_client::image::Image, ReplayError> {
+    let deadline = Instant::now() + IMAGE_TIMEOUT;
+    loop {
+        client.poll();
+        let registration = client
+            .subscription(subscription)
+            .and_then(|subscription| subscription.images().first())
+            .map(deepmsg_client::image::Image::registration_id);
+        if let Some(registration) = registration {
+            return client
+                .take_image(subscription, registration)
+                .ok_or_else(|| {
+                    ReplayError::Client("the replay image left the subscription".to_owned())
+                });
+        }
+        if Instant::now() > deadline {
+            return Err(ReplayError::Timeout(
+                "the replay image never appeared".to_owned(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}

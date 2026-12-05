@@ -45,11 +45,11 @@ fn main() -> ExitCode {
             } else {
                 print!("{}", report.to_table());
             }
-            if let Some(path) = &prometheus {
-                if let Err(error) = write_prometheus(path, &report) {
-                    eprintln!("fix-bench: {error}");
-                    return ExitCode::FAILURE;
-                }
+            if let Some(path) = &prometheus
+                && let Err(error) = write_prometheus(path, &report)
+            {
+                eprintln!("fix-bench: {error}");
+                return ExitCode::FAILURE;
             }
             if report.completed == 0 {
                 eprintln!("fix-bench: no report was received");

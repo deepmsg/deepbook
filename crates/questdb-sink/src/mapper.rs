@@ -338,6 +338,13 @@ impl Mapper {
         let Some(md_seq) = service.market_sequence() else {
             return Ok(());
         };
+        // The bucket advances for **every** market event, including the ones a
+        // checkpoint suppresses. Otherwise a resumed run starts with no
+        // previous bucket and writes one extra L2 row for the bucket its
+        // checkpoint fell inside (measured: three kills, three extra rows).
+        let bucket = ts_ns.div_euclid(self.config.l2_bucket_ns.max(1));
+        let bucket_changed = bucket != self.last_l2_bucket;
+        self.last_l2_bucket = bucket;
         if self.writable.covers_market(md_seq) {
             return Ok(());
         }
@@ -386,38 +393,35 @@ impl Mapper {
         }
         batcher.row_quiet(RowKey::Market { md_seq })?;
 
-        let bucket = ts_ns.div_euclid(self.config.l2_bucket_ns.max(1));
-        if bucket != self.last_l2_bucket {
-            self.last_l2_bucket = bucket;
-            if service.top_levels(self.config.depth, &mut self.bids, &mut self.asks)
-                && (!self.bids.is_empty() || !self.asks.is_empty())
-            {
-                self.bid_prices.clear();
-                self.bid_sizes.clear();
-                self.ask_prices.clear();
-                self.ask_sizes.clear();
-                for level in &self.bids {
-                    self.bid_prices.push(to_f64(level.price, scale));
-                    self.bid_sizes.push(level.qty as f64);
-                }
-                for level in &self.asks {
-                    self.ask_prices.push(to_f64(level.price, scale));
-                    self.ask_sizes.push(level.qty as f64);
-                }
-                {
-                    let buffer = batcher.buffer();
-                    buffer
-                        .table("deepbook_l2_book")?
-                        .symbol("symbol", &self.config.symbol)?
-                        .column_i64("md_seq", as_i64(md_seq))?
-                        .column_arr("bid_prices", &self.bid_prices)?
-                        .column_arr("bid_sizes", &self.bid_sizes)?
-                        .column_arr("ask_prices", &self.ask_prices)?
-                        .column_arr("ask_sizes", &self.ask_sizes)?
-                        .at(TimestampNanos::new(ts_ns))?;
-                }
-                batcher.row_quiet(RowKey::Market { md_seq })?;
+        if bucket_changed
+            && service.top_levels(self.config.depth, &mut self.bids, &mut self.asks)
+            && (!self.bids.is_empty() || !self.asks.is_empty())
+        {
+            self.bid_prices.clear();
+            self.bid_sizes.clear();
+            self.ask_prices.clear();
+            self.ask_sizes.clear();
+            for level in &self.bids {
+                self.bid_prices.push(to_f64(level.price, scale));
+                self.bid_sizes.push(level.qty as f64);
             }
+            for level in &self.asks {
+                self.ask_prices.push(to_f64(level.price, scale));
+                self.ask_sizes.push(level.qty as f64);
+            }
+            {
+                let buffer = batcher.buffer();
+                buffer
+                    .table("deepbook_l2_book")?
+                    .symbol("symbol", &self.config.symbol)?
+                    .column_i64("md_seq", as_i64(md_seq))?
+                    .column_arr("bid_prices", &self.bid_prices)?
+                    .column_arr("bid_sizes", &self.bid_sizes)?
+                    .column_arr("ask_prices", &self.ask_prices)?
+                    .column_arr("ask_sizes", &self.ask_sizes)?
+                    .at(TimestampNanos::new(ts_ns))?;
+            }
+            batcher.row_quiet(RowKey::Market { md_seq })?;
         }
         batcher.flush_if_needed()?;
         Ok(())

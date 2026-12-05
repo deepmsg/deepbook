@@ -7,12 +7,11 @@ know it exists.
 ## Run
 
 QuestDB 10.2.0 is the target (arrays, `TIMESTAMP_NS`, `DEDUP UPSERT`). Its
-build is compiled for Java 25 (class file 69); on a Java 21 host, QuestDB
-**9.2.2** has the same array, nanosecond and dedup surface and is what the
-local validation ran on: schema applied, ILP v2 arrays accepted (a one-sided
-book writes an empty array), dedup verified by re-sending every row, and a
-SIGKILL while a batch was pending against a frozen server recovered to exact
-counts.
+build is compiled for Java 25 (class file 69), so a Java 21 host needs QuestDB
+**9.2.2** (same array, nanosecond and dedup surface) or a JRE 25 for 10.2. Both
+were validated: the schema applies, ILP v2 arrays are accepted (a one-sided
+book writes an empty array), deduplication survives a full re-send, and the
+tables match exactly after kills and a frozen server.
 
 With Docker:
 

@@ -237,6 +237,18 @@ struct Slot {
     tombstone: bool,
 }
 
+/// The occupancy at which the window rebuilds, as a fraction: seven eighths.
+///
+/// Rebuilding only at a **full** table is a cliff, not a preference. Evicted
+/// entries leave tombstones, and once live entries plus tombstones fill every
+/// slot, a probe for a key that is not there scans the whole table before it
+/// gives up. A run with more unique ids than the window (a day of trading, or
+/// a replay of one) then degrades from microseconds to milliseconds per
+/// command. Rebuilding at 7/8 keeps probes short; the rebuild itself is
+/// O(window) and happens every `window / 8` inserts.
+const MAX_OCCUPANCY_NUM: usize = 7;
+const MAX_OCCUPANCY_DEN: usize = 8;
+
 /// The bounded `(account, ClOrdID)` window.
 pub struct IdMap {
     slots: Vec<Slot>,
@@ -256,10 +268,17 @@ impl IdMap {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(2);
-        // One slot more than the window, rounded up, so the window itself
-        // can never fill the table. A power-of-two window would otherwise
-        // sit at load 1.0 and rebuild on every insert once full.
-        let slots_len = capacity.saturating_add(1).next_power_of_two();
+        // **Two** slots per window entry, rounded up, not one. The window's
+        // live entries occupy at most half the table, which leaves the
+        // tombstones eviction creates room before the rebuild threshold: a
+        // table sized just above the window reaches the threshold on its live
+        // entries alone and rebuilds on every insert (measured: a 1,000,000
+        // entry window stalled at 917,000, the 7/8 point of its 1,048,576-slot
+        // table).
+        let slots_len = capacity
+            .saturating_add(1)
+            .saturating_mul(2)
+            .next_power_of_two();
         Self {
             slots: vec![Slot::default(); slots_len],
             spare: Vec::with_capacity(slots_len),
@@ -311,7 +330,8 @@ impl IdMap {
         if self.len >= self.max_entries {
             self.evict_oldest();
         }
-        if self.len + self.tombstones >= self.slots.len() {
+        if (self.len + self.tombstones) * MAX_OCCUPANCY_DEN >= self.slots.len() * MAX_OCCUPANCY_NUM
+        {
             self.rehash();
             let (_, fresh) = probe(&self.slots, &key);
             index = fresh;
@@ -465,6 +485,17 @@ fn hash(key: &Key) -> usize {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    // FNV-1a's low bits are weak, and the table masks exactly those
+    // (`hash & (len - 1)`). Sequential ids — `C-1`, `C-2`, or a day's
+    // numeric ClOrdIDs — then land in a handful of clusters, and a full
+    // window's probes walk them. One murmur-style finalizer mixes the high
+    // bits down, and it stays deterministic: every member hashes the same
+    // way.
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^= hash >> 33;
     usize::try_from(hash).unwrap_or(usize::MAX)
 }
 
@@ -550,6 +581,31 @@ mod tests {
         assert_eq!(3, map.len());
         assert!(map.get(1, cl("C-0")).is_none());
         assert!(map.get(1, cl("C-3")).is_some());
+    }
+
+    #[test]
+    fn the_window_rebuilds_before_the_table_fills() {
+        let window = 4_096;
+        let mut map = IdMap::new(window);
+        for index in 0..(window * 8) {
+            map.insert(
+                1,
+                cl(&format!("K{index:019}")),
+                Seen {
+                    state: SeenState::Active,
+                    ..Seen::default()
+                },
+            );
+            // Live entries plus tombstones must stay clear of a full table:
+            // a probe that runs out of empty slots scans the whole table.
+            assert!(
+                (map.len + map.tombstones) * 8 < map.slots.len() * 7 + 16,
+                "occupancy {} of {} after {index}",
+                map.len + map.tombstones,
+                map.slots.len()
+            );
+        }
+        assert_eq!(window, map.len());
     }
 
     #[test]

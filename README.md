@@ -8,31 +8,16 @@ DeepOUCH/1.0, built as a **deterministic state machine** on top of
 
 The goal is a runnable vertical slice that can be demonstrated and measured:
 FIX or DeepOUCH client → gateway → replicated log → risk → matching →
-execution reports → market data → snapshot/recovery, with a client-side RTT
-number, a replay that produces the same state twice, and an out-of-process
-projection of the same log into QuestDB.
+execution reports → market data → snapshot/recovery → QuestDB analytical
+projection, with a client-side RTT number and a replay that produces the same
+state twice.
 
-> Status: **M0–M8 merged.** The FIX session,
-> epoll/io_uring acceptor, engine seam, matching engine, market-data channels
-> and dashboard are in place. M4 adds engine snapshot/restore, the
-> `ClusteredService` adapter and `engine-container`, the gateway's
-> `ClusterEngine`, `fix-gateway --cluster`, and a process e2e that kills the
-> engine's host and continues the book from the recovered state (ADR 0005,
-> ADR 0006). M5 adds the open-loop `fix-bench` client, opt-in journal batching
-> and the epoll/io_uring comparison (ADR 0007, ADR 0009), plus the
-> market-data → admin → WebSocket/Grafana path (ADR 0008). M6 replaces the
-> book with a price band and a radix-64 bitmap (ADR 0011). M7 adds the
-> per-seat outbox and `DBS3` snapshots, multi-seat FIX routing and the
-> DeepOUCH/1.0 `ouch-gateway` (ADR 0012). M8 adds `questdb-sink`, an
-> out-of-process tailer that replays the recorded consensus log through the
-> same deterministic engine and projects fills, order events, BBO and L2 depth
-> into QuestDB.
-
-**Jump to:** [Matching engine](#matching-engine-m2) ·
-[Cluster mode](#cluster-mode-m4) ·
-[Multi-seat routing and DeepOUCH](#multi-seat-routing-and-deepouch-m7) ·
-[Time-series archive](#time-series-archive-m8) ·
-[Benchmark](#benchmark-m5)
+Jump to: [Architecture](#architecture) ·
+[Matching engine (Radix-64)](#matching-engine) ·
+[Benchmarks](#benchmark) ·
+[Multi-seat & DeepOUCH](#multi-seat-routing-and-deepouch) ·
+[QuestDB archive](#time-series-archive-questdb) ·
+[Cluster & failover](#cluster-mode)
 
 ## What deepmsg provides, and what deepbook brings
 
@@ -71,15 +56,333 @@ OUCH client ──TCP──▶ ouch-gateway ──┴──▶ deepmsg cluster (
 Cluster egress returns through the same gateway connections. A single-node
 cluster is the default deployment. The archive side is separate: the consensus
 log recording and the service snapshots are replayed by `questdb-sink` into
-QuestDB ([M8](#time-series-archive-m8)), and nothing on the matching path talks
-to it. Three nodes are used only for the failover demo; a single node is a
-first-class configuration (quorum of one), not a degraded mode.
+QuestDB (see [Time-series archive](#time-series-archive-questdb)), and nothing
+on the matching path talks to it. Three nodes are used only for the failover
+demo; a single node is a first-class configuration (quorum of one), not a
+degraded mode.
 
-## Design
+## Matching engine
 
-Decisions that affect the code are recorded as ADRs in [`docs/adr/`](docs/adr/).
-Longer design documents are maintained outside this repository. The deepmsg pin
-and the local patch recipe are in [`docs/deps.md`](docs/deps.md).
+```bash
+cargo test -p deepbook-engine-core
+```
+
+`engine-core` is a pure state machine: the only ordering input is the log
+position, and every output is an event. Price-time matching runs over a slab
+and a **price band with a three-level radix-64 bitmap** (ADR 0011): each side
+is a contiguous `Box<[PriceLevel]>` over a 262,144-tick band (4 MiB per side)
+plus `l0`/`l1`/`l2` words, so the best price is three `tzcnt`/`lzcnt`s and
+opening a new level is an array write and a bit set. The duplicate-`ClOrdID`
+window's table rebuilds once live entries plus eviction tombstones reach 7/8
+of its slots, and its hash ends in a murmur-style mix: a long run of unique
+ids used to degrade from microseconds to minutes per command when the window
+rolled; one million commands now take 0.44–0.66 s. An order priced outside
+the band still rests, in a cold `BTreeMap` (`outlier_inserts` counts the one
+allocating path). When the last trade comes within 16,384 ticks of an edge,
+or leaves the band, the base moves once, aligned to 65,536 ticks, and is
+persisted in the engine snapshot (v3). It implements limit and market orders,
+DAY/GTC/IOC/FOK, cancel/replace (a same-price size reduction keeps queue
+priority), post-only, self-trade prevention (off, cancel resting, or reject
+taker), the common pre-trade limits, a bounded duplicate-`ClOrdID` window and
+end-of-day expiry of resting DAY orders (a logged `ExpireDayOrders` command
+offered by the cluster service at UTC midnight). A retry of an accepted order
+replays its original acknowledgement instead of rejecting it.
+
+The acceptance tests are in the crate:
+
+- `tests/differential.rs` runs proptest command streams through the slab engine
+  and a naive `Vec` oracle, comparing trades and the final book view.
+- `tests/allocation.rs` installs a counting allocator and asserts that
+  matching, canceling, opening a brand-new in-band level and rolling the
+  duplicate window allocate **zero** after warmup (out-of-band inserts are the
+  one counted exception).
+- Unit tests cover partial fills, price-time priority, market sweeps, TIF,
+  post-only, self-trade, replace priority, risk and replay determinism.
+
+The snapshot format and the cluster adapter are covered under
+[Snapshots and cluster adapter](#snapshots-and-cluster-adapter).
+
+## Benchmark
+
+`fix-bench` is an open-loop FIX client. It queues IOC buys at absolute send
+deadlines, takes `t0` when the order is queued and `t1` when the first report
+for its `ClOrdID` is decoded, and prints nearest-rank percentiles:
+
+```bash
+cargo run --release -p deepbook-bench --bin fix-bench -- \
+  --connect 127.0.0.1:9876 --rate 10000 --samples 100000 --warmup 5000
+# or one JSON object for a script:
+cargo run --release -p deepbook-bench --bin fix-bench -- --json ...
+```
+
+Every order it sends is an IOC buy at a price the book does not cross, so each
+is acknowledged and then cancelled: **the benchmark produces no trades.** These
+numbers describe the pipe — FIX decode, gateway, cluster replication, book
+insertion and cancel — and never the matcher. `fix-scenario` is the client that
+does cross, and checks each fill (see [What a leader change does to the
+trading](#what-a-leader-change-does-to-the-trading)).
+
+The one-click stack (driver + module + `engine-container` + `fix-gateway
+--cluster`) prints the machine fingerprint and the result table:
+
+```bash
+deploy/bench.sh --rate 10000 --samples 20000 --warmup 2000
+deploy/bench.sh --journal-sync each ...   # the per-message durability policy
+deploy/bench.sh --tick-us 50 ...          # epoll poll ceiling; 200 µs default
+```
+
+`--journal-sync batch --journal-batch 64` (the script's default) batches the
+session journal and sequence-file syncs; a crash then loses at most 63
+outbound messages (ADR 0007). The default deployment keeps `fdatasync` per
+message.
+
+The gateway runs on `epoll` by default and on `io_uring` with `--backend
+uring` (ADR 0009). The backend comparison is one command:
+
+```bash
+deploy/bench.sh --compare --rate 5000 --samples 20000 --warmup 2000
+```
+
+It runs `epoll, uring, uring, epoll` (ABBA), a separate gateway process and
+account per arm, and prints:
+
+| backend | p50 | p90 | p99 | p99.9 | completed |
+|---|---|---|---|---|---|
+| epoll | 311–312 µs | 313 µs | 339–403 µs | 1.6–6.0 ms | 20 000 / 20 000 |
+| io_uring | 112 µs | 112–113 µs | 123–175 µs | 0.6–1.2 ms | 20 000 / 20 000 |
+
+Both arms sustained 5 000 orders/s at a 5 k/s offered rate; the uring p50 is
+64% lower (median 112 µs against 311 µs). At this rate the epoll median is the
+uring median plus the 200 µs poll ceiling — the poll design, not the I/O path:
+at 10k/s the queue never empties and `--tick-us 50` and `--tick-us 200` give
+the same median (193 µs against 197 µs). The run takes about a minute because
+each arm waits out the consensus module's session timeout before the next.
+
+The same stack at a 10k/s offered rate, 20k samples, default 200 µs tick:
+
+| journal policy | achieved | p50 | p99 | p99.9 |
+|---|---|---|---|---|
+| `each` | 10.0k orders/s | 205 µs | 3.31 ms | 6.20 ms |
+| `batch 64` | 10.0k orders/s | 197 µs | 234 µs | 1.40 ms |
+
+Both policies keep up with the offered rate here, so batching buys the tail
+rather than the rate: p99 falls by 14× and p99.9 by 4.4×. (The WSL2 run of the
+same comparison also showed a throughput difference, 5.5k against 9.8k
+orders/s; it does not reproduce on this machine.) The 50k/s offered run still
+saturates below the offered rate — 45.9k orders/s with a 54 ms median backlog —
+reported as a backlog, not as a throughput.
+
+All numbers above are from the Linux bench machine (Intel i7-9700K, 8 CPUs,
+kernel 7.0.0-38-generic, `release` profile, deepmsg `4bddeef`, session
+directories on `/dev/shm`). Each run prints the machine fingerprint and the
+binary digests, and `bench.sh` refuses binaries that are not the pinned revision
+(`docs/deps.md`).
+
+### DeepOUCH and the FIX-vs-OUCH ABBA
+
+`ouch-bench` is the DeepOUCH open-loop client; it shares the absolute-time
+scheduler and the histogram with `fix-bench` (t0 when the frame is queued for
+the socket, t1 at the first report for its `cl_ord_id`):
+
+```bash
+cargo run --release -p deepbook-bench --bin ouch-bench -- \
+  --connect 127.0.0.1:9880 --seat 1 --token <64 hex> \
+  --rate 5000 --samples 20000 --warmup 2000
+```
+
+`deploy/protocol-abba.sh` runs the pre-registered comparison against an
+already-running stack (one cluster, one container, `fix-gateway --seats` and
+`ouch-gateway --seats`): FIX → OUCH → OUCH → FIX, one JSON per arm, the
+FIX/FIX noise floor, and `--fix-cpus`/`--ouch-cpus` to pin each client.
+
+On the single-host e2e rig at 5 000 orders/s (20 000 samples) OUCH's p50 was
+245 µs against FIX's 309–312 µs, **21% lower**; p99 was 3.4% worse and
+`E[X | X < p99]` 5.7% lower. The p50 clears twice the FIX-vs-FIX noise floor
+(0.86%), but the preregistered `E[X]`/p99 gate is **not met**: at this point
+the protocol gain is diluted by the cluster, the event loop and the client's
+own cost. At 2 000 orders/s the arms are inside the noise floor. At 10 000
+orders/s the single-host stack tops out at about 7.8k orders/s with a ~0.11 s
+p50 — a capacity result, not a protocol measurement; pinning the processes
+and the multi-host run are the next capacity steps.
+
+These are single-host e2e numbers, not the bench machine's
+numbers above: different topology, separate binaries and no market data.
+
+## Multi-seat routing and DeepOUCH
+
+One gateway hosts many seats over one cluster session. A seat is one account
+and one protocol, fixed in `seats.toml`; `engine-container`, `fix-gateway` and
+`ouch-gateway` load the same file and print its hash, so a run log shows
+whether the copies agree, and the service refuses a `BindSeat` whose seat or
+account does not match its own copy:
+
+```toml
+[[seat]]
+seat_id = 1
+account_id = 11
+protocol = "ouch"
+token = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+[[seat]]
+seat_id = 2
+account_id = 12
+protocol = "fix"
+sender = "DEEPBOOK"
+target = "CLIENT"
+journal = "seats/2"          # optional; default seat_<id>
+```
+
+Start the container with `-Ddeepbook.seats=seats.toml`. `fix-gateway
+--cluster --seats seats.toml` routes the first `Logon` by `49`/`56` to its
+configured FIX seat, so one port hosts every FIX seat; the OUCH seats are
+served by `ouch-gateway`, which logs them in with the seat id and the seat's
+32-byte token:
+
+```bash
+cargo run -p deepbook-gateway --bin ouch-gateway -- \
+  --bind 127.0.0.1:9880 --driver-dir /dev/shm/aeron --seats seats.toml
+```
+
+Every command travels in an 8-byte seat envelope; the service assigns
+`seat_seq` in log order and keeps a protocol-neutral per-seat outbox (8 MiB
+per seat, 128 MiB across all seats) until the gateway's journal has durably
+acknowledged the range (`AckSeat` follows the journal's sync policy, never a
+page-cache write). A second login of the same seat fences the first by epoch,
+across gateways as well as within one. An overflowed or lost journal resyncs
+the seat from the account's resting orders: FIX renders the synthetic state
+as an `ExecutionReport` with `ExecType=D` and `58=RESYNC`, DeepOUCH as an
+`OrderAccepted`. DeepOUCH/1.0 is 14 fixed-width little-endian messages over
+TCP with `TCP_NODELAY`; it is plaintext and belongs inside a colocation
+private network or a dedicated VPC/private link, not on the public internet.
+The wire tables, budgets and fault-injection matrix are in ADR 0012.
+
+Snapshots are `DBS3`: the unchanged `DBS2` engine record nested under the seat
+state (pins, epochs, generations, outbox contents), and `DBS3` still reads the
+legacy bare `DBS1`/`DBS2` and the `MDS1`-prefixed records. The ignored
+cross-gateway e2e, `a_fix_maker_and_an_ouch_taker_meet_across_two_gateways`,
+rests a FIX order and crosses it from an OUCH seat.
+
+## Time-series archive (QuestDB)
+
+`questdb-sink` is a separate process. It replays a recorded deepmsg consensus
+log through the same deterministic engine the container runs, and projects the
+engine's events into QuestDB. The matching path never talks to it.
+
+The archive is the only source: it holds the consensus log recording and the
+service snapshots, not egress, so the sink re-derives every event from ingress
+rather than decoding a report stream.
+
+- Four tables — `deepbook_fills`, `deepbook_order_events`, `deepbook_bbo` and
+  `deepbook_l2_book`. The DDL and its dedup keys are in
+  [`deploy/questdb/schema.sql`](deploy/questdb/schema.sql); the TCA queries
+  (100 ms markout with `ASOF JOIN`, OHLCV/VWAP with `SAMPLE BY`) are in
+  [`deploy/questdb/queries_tca.sql`](deploy/questdb/queries_tca.sql).
+- Every row carries the engine's own identity — `(ts, log_pos, event_seq)` for
+  order rows and `(ts, symbol, md_seq)` for market rows — and those are the
+  tables' `DEDUP UPSERT` keys. A replay after a process crash (not a host power
+  loss) rewrites the same keys, so a killed sink converges to the same rows.
+  HTTP ILP's 2xx is a WAL commit, not an `fsync`.
+- A replay to a container snapshot's position reproduces the container's
+  `book_hash`; the ignored integration test checks that against a retained
+  cluster run. The newest term's committed bound comes from the local CnC
+  commit-position counter, and a term that cannot be proven committed is
+  refused rather than projected speculatively.
+
+Run it (the full recipe, including the no-Docker QuestDB start, is
+[`deploy/questdb/README.md`](deploy/questdb/README.md)):
+
+```bash
+cargo build --release -p deepbook-questdb-sink
+target/release/questdb-sink --cluster-dir <cluster dir> --aeron-dir <aeron dir> \
+  --questdb 'http::addr=127.0.0.1:9000;protocol_version=2;'
+# without --questdb it is a dry run: every row is encoded, nothing is sent
+deploy/questdb/demo.sh <cluster dir> <aeron dir>   # schema, replay, TCA answers
+deploy/questdb/chaos.sh <cluster dir> <aeron dir> <to-position> 3   # kill, restart, compare
+```
+
+`<to-position>` is the committed log position to replay up to. `questdb-sink`
+accepts the same `-Ddeepbook.risk.*` and `-Ddeepbook.seats` flags as
+`engine-container`, so replay applies the same risk decisions and seat bindings
+as the cluster. Risk limits are deployment configuration, not log state (ADR
+0005): a sink started with different limits would accept or reject a different
+set of orders and project a different book.
+
+Measured on the single-host rig (`release`, 8 CPUs) with a synthetic log of one
+million takes against one resting order (6.1M rows, 1M fills):
+
+| what | result |
+|---|---|
+| projection, one core, no database | 6.1M rows in 4.2 s = **1.44M rows/s** |
+| end-to-end HTTP ILP into a colocated QuestDB | **406K rows/s** (sink CPU 4.8 s of 15.0 s) |
+| catch-up after the server was frozen 5 s | 17 s for 6.1M rows |
+| three SIGKILLs during the projection | final table counts equal the baseline exactly |
+
+The hot-path isolation is measured, not assumed: with QuestDB stopped with
+`SIGSTOP` and the sink blocked on its flush, the FIX benchmark's p99 was
+215 µs against a 265–292 µs baseline; with QuestDB ingesting on the same
+8-core host, p99 rose to 7.6 ms. That is host CPU contention, not a
+sink/cluster interaction, so the strict "within 1%" claim needs a separate host
+or a cgroup for the projection.
+
+The synthetic generator (`crates/questdb-sink/tests/synthetic_log.rs`) writes a
+real archive recording of a `SessionOpen`, two `BindSeat`s and N `SeatCommand`s,
+so the sink cannot tell it from a cluster's own recording. QuestDB 10.2.0
+requires Java 25; on a Java 21 host 9.2.2 has the same array, nanosecond and
+dedup surface. Both were validated, including a full re-send under `DEDUP`.
+
+Known debt: a `DBS3` snapshot does not carry `seat -> cluster_session_id`
+bindings, so a sink starting from a mid-stream snapshot needs a binding
+pre-pass or a `DBS4` snapshot. This version replays from genesis and refuses a
+log whose earliest term starts mid-history.
+
+## Market data
+
+```bash
+cargo test -p deepbook-marketdata
+
+# the driver loss-generator test (needs the deepmsg checkout and its binaries)
+DEEPBOOK_DEEPMSG_DIR=../deepmsg cargo test -p deepbook-marketdata \
+  --test deepmsg_loss -- --nocapture
+```
+
+`marketdata` has a producer-side `MarketDataService` and a consumer-side
+`Subscriber`:
+
+- one contiguous `md_seq` per symbol, assigned to every incremental (trade and
+  book update);
+- a bounded ring of recent incrementals and a level snapshot at the last
+  sequence;
+- a subscriber that ignores stale/duplicate messages, reports a hole, and
+  recovers through the request/response channel with either the missing
+  incrementals or a snapshot;
+- a versioned fixed wire frame (`marketdata::wire`), with a deepmsg transport
+  adapter (`marketdata::deepmsg`) and a `reliable=false` subscription for the
+  loss path.
+
+`tests/recovery.rs` drives a simulated lossy link (including a blackout longer
+than the ring), and `tests/deepmsg_loss.rs` starts the production media driver
+with `deepmsg.debug.send.data.loss.drop.every=4`, publishes 1024-byte frames,
+and proves the subscriber catches up with the same book. The driver test skips when the
+deepmsg checkout is absent, so the default workspace run needs no external
+build. ADR 0004 records the channel and recovery semantics.
+
+## Snapshots and cluster adapter
+
+`engine-core` has `Engine::snapshot()` / `Engine::restore()`:
+the snapshot preserves the slab slots, every slot's generation, the free-list
+order, the band levels and their base price (schema v3), the idempotency
+window, the DAY/GTC flag, the open-order counts and the kill switches. A
+restored engine has the same book hash and produces the same future order ids
+and events as the engine that wrote the snapshot.
+
+`engine-cluster` has the SBE `DBS2` snapshot record and the `DBS3`
+envelope around it (seat pins, epochs, generations and outbox contents), the
+`EngineService` `ClusteredService` adapter (seat envelope command/event wire,
+per-account routing, the per-seat outbox, chunked snapshot write and restore)
+and the `engine-container` binary. The gateway's cluster client
+and the process-based single-node kill/restart e2e are covered in
+[Cluster mode](#cluster-mode); ADR 0005, ADR 0006 and ADR 0012 record the
+decisions.
 
 ## Layout
 
@@ -97,7 +400,7 @@ crates/
   http/            the admin's HTTP/1.1 server
   codec/snapshot/  generated SBE codec for the engine snapshot record
   bench/           open-loop client, latency harness
-  questdb-sink/    M8: archive tailer projecting the log into QuestDB
+  questdb-sink/    archive tailer projecting the log into QuestDB
   spike/           cluster checks: process control, latency, recovery
   ui/              static dashboard (not a workspace member)
 schemas/           SBE XML
@@ -105,6 +408,12 @@ deploy/            compose, bind-core scripts, spike scripts, QuestDB schema/que
 docs/              ADRs and dependency notes
 tests/             integration / conformance / differential / replay
 ```
+
+## Design
+
+Decisions that affect the code are recorded as ADRs in [`docs/adr/`](docs/adr/).
+Longer design documents are maintained outside this repository. The deepmsg pin
+and the local patch recipe are in [`docs/deps.md`](docs/deps.md).
 
 ## Build
 
@@ -135,12 +444,25 @@ cargo run -p deepbook-gateway --bin fix-gateway -- \
 
 It accepts the configured `SenderCompID`/`TargetCompID` pair (default
 `DEEPBOOK`/`CLIENT`) and journals each session under `--session-dir`. Without
-`--cluster` the M1 stub answers; with it the matching engine runs in the
-cluster (below). This is the single-seat mode; `--cluster --seats seats.toml`
-hosts many FIX seats on one port (see [Multi-seat routing and
-DeepOUCH](#multi-seat-routing-and-deepouch-m7)). `--help` lists the options.
+`--cluster` a stub answers; with it the matching engine runs in the
+cluster (see [Cluster mode](#cluster-mode)). This is the single-seat mode;
+`--cluster --seats seats.toml` hosts many FIX seats on one port (see
+[Multi-seat routing and DeepOUCH](#multi-seat-routing-and-deepouch)). `--help`
+lists the options.
 
-## Cluster mode (M4)
+## FIX conformance
+
+```bash
+./tests/fix_conformance/run.sh
+```
+
+Starts the real gateway and drives it with QuickFIX/J and a byte-level probe:
+logon, order/report, an in-window resend with `43`/`122` and an admin gap fill,
+and an over-window `Logout`. The script fetches the QuickFIX/J jars into
+`target/quickfixj/` on first use; see
+[`tests/fix_conformance/README.md`](tests/fix_conformance/README.md).
+
+## Cluster mode
 
 The engine is a deepmsg `ClusteredService` hosted by `engine-container`; the
 gateway is a FIX acceptor in front of a deepmsg cluster session:
@@ -274,240 +596,7 @@ two halves of the script.
 which every line carries the terminal status, cumulative quantity and fill
 prices the engine must produce, and fails on the first line that disagrees.
 
-## Multi-seat routing and DeepOUCH (M7)
-
-One gateway hosts many seats over one cluster session. A seat is one account
-and one protocol, fixed in `seats.toml`; `engine-container`, `fix-gateway` and
-`ouch-gateway` load the same file and print its hash, so a run log shows
-whether the copies agree, and the service refuses a `BindSeat` whose seat or
-account does not match its own copy:
-
-```toml
-[[seat]]
-seat_id = 1
-account_id = 11
-protocol = "ouch"
-token = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-
-[[seat]]
-seat_id = 2
-account_id = 12
-protocol = "fix"
-sender = "DEEPBOOK"
-target = "CLIENT"
-journal = "seats/2"          # optional; default seat_<id>
-```
-
-Start the container with `-Ddeepbook.seats=seats.toml`. `fix-gateway
---cluster --seats seats.toml` routes the first `Logon` by `49`/`56` to its
-configured FIX seat, so one port hosts every FIX seat; the OUCH seats are
-served by `ouch-gateway`, which logs them in with the seat id and the seat's
-32-byte token:
-
-```bash
-cargo run -p deepbook-gateway --bin ouch-gateway -- \
-  --bind 127.0.0.1:9880 --driver-dir /dev/shm/aeron --seats seats.toml
-```
-
-Every command travels in an 8-byte seat envelope; the service assigns
-`seat_seq` in log order and keeps a protocol-neutral per-seat outbox (8 MiB
-per seat, 128 MiB across all seats) until the gateway's journal has durably
-acknowledged the range (`AckSeat` follows the journal's sync policy, never a
-page-cache write). A second login of the same seat fences the first by epoch,
-across gateways as well as within one. An overflowed or lost journal resyncs
-the seat from the account's resting orders: FIX renders the synthetic state
-as an `ExecutionReport` with `ExecType=D` and `58=RESYNC`, DeepOUCH as an
-`OrderAccepted`. DeepOUCH/1.0 is 14 fixed-width little-endian messages over
-TCP with `TCP_NODELAY`; it is plaintext and belongs inside a colocation
-private network or a dedicated VPC/private link, not on the public internet.
-The wire tables, budgets and fault-injection matrix are in ADR 0012.
-
-Snapshots are `DBS3`: the unchanged `DBS2` engine record nested under the seat
-state (pins, epochs, generations, outbox contents), and `DBS3` still reads the
-legacy bare `DBS1`/`DBS2` and the `MDS1`-prefixed records. The ignored
-cross-gateway e2e, `a_fix_maker_and_an_ouch_taker_meet_across_two_gateways`,
-rests a FIX order and crosses it from an OUCH seat.
-
-## Time-series archive (M8)
-
-`questdb-sink` is a separate process. It replays a recorded deepmsg consensus
-log through the same deterministic engine the container runs, and projects the
-engine's events into QuestDB. The matching path never talks to it.
-
-The archive is the only source: it holds the consensus log recording and the
-service snapshots, not egress, so the sink re-derives every event from ingress
-rather than decoding a report stream.
-
-- Four tables — `deepbook_fills`, `deepbook_order_events`, `deepbook_bbo` and
-  `deepbook_l2_book`. The DDL and its dedup keys are in
-  [`deploy/questdb/schema.sql`](deploy/questdb/schema.sql); the TCA queries
-  (100 ms markout with `ASOF JOIN`, OHLCV/VWAP with `SAMPLE BY`) are in
-  [`deploy/questdb/queries_tca.sql`](deploy/questdb/queries_tca.sql).
-- Every row carries the engine's own identity — `(ts, log_pos, event_seq)` for
-  order rows and `(ts, symbol, md_seq)` for market rows — and those are the
-  tables' `DEDUP UPSERT` keys. A replay after a process crash (not a host power
-  loss) rewrites the same keys, so a killed sink converges to the same rows.
-  HTTP ILP's 2xx is a WAL commit, not an `fsync`.
-- A replay to a container snapshot's position reproduces the container's
-  `book_hash`; the ignored integration test checks that against a retained
-  cluster run. The newest term's committed bound comes from the local CnC
-  commit-position counter, and a term that cannot be proven committed is
-  refused rather than projected speculatively.
-
-Run it (the full recipe, including the no-Docker QuestDB start, is
-[`deploy/questdb/README.md`](deploy/questdb/README.md)):
-
-```bash
-cargo build --release -p deepbook-questdb-sink
-target/release/questdb-sink --cluster-dir <cluster dir> --aeron-dir <aeron dir> \
-  --questdb 'http::addr=127.0.0.1:9000;protocol_version=2;'
-# without --questdb it is a dry run: every row is encoded, nothing is sent
-deploy/questdb/demo.sh <cluster dir> <aeron dir>   # schema, replay, TCA answers
-deploy/questdb/chaos.sh <cluster dir> <aeron dir> <to-position> 3   # kill, restart, compare
-```
-
-`<to-position>` is the committed log position to replay up to. `questdb-sink`
-reads the container's own `-Ddeepbook.risk.*` and `-Ddeepbook.seats` settings,
-so replay applies the same risk decisions and seat bindings as the cluster.
-Risk limits are deployment configuration, not log state (ADR 0005): a sink
-started with different limits would accept or reject a different set of orders
-and project a different book.
-
-Measured on the single-host rig (`release`, 8 CPUs) with a synthetic log of one
-million takes against one resting order (6.1M rows, 1M fills):
-
-| what | result |
-|---|---|
-| projection, one core, no database | 6.1M rows in 4.2 s = **1.44M rows/s** |
-| end-to-end HTTP ILP into a colocated QuestDB | **406K rows/s** (sink CPU 4.8 s of 15.0 s) |
-| catch-up after the server was frozen 5 s | 17 s for 6.1M rows |
-| three SIGKILLs during the projection | final table counts equal the baseline exactly |
-
-The hot-path isolation is measured, not assumed: with QuestDB stopped with
-`SIGSTOP` and the sink blocked on its flush, the FIX benchmark's p99 was
-215 µs against a 265–292 µs baseline; with QuestDB ingesting on the same
-8-core host, p99 rose to 7.6 ms. That is host CPU contention, not a
-sink/cluster interaction, so the strict "within 1%" claim needs a separate host
-or a cgroup for the projection.
-
-The synthetic generator (`crates/questdb-sink/tests/synthetic_log.rs`) writes a
-real archive recording of a `SessionOpen`, two `BindSeat`s and N `SeatCommand`s,
-so the sink cannot tell it from a cluster's own recording. QuestDB 10.2.0
-requires Java 25; on a Java 21 host 9.2.2 has the same array, nanosecond and
-dedup surface. Both were validated, including a full re-send under `DEDUP`.
-
-Known debt: a `DBS3` snapshot does not carry `seat -> cluster_session_id`
-bindings, so a sink starting from a mid-stream snapshot needs a binding
-pre-pass or a `DBS4` snapshot. This version replays from genesis and refuses a
-log whose earliest term starts mid-history.
-
-## Benchmark (M5)
-
-`fix-bench` is an open-loop FIX client. It queues IOC buys at absolute send
-deadlines, takes `t0` when the order is queued and `t1` when the first report
-for its `ClOrdID` is decoded, and prints nearest-rank percentiles:
-
-```bash
-cargo run --release -p deepbook-bench --bin fix-bench -- \
-  --connect 127.0.0.1:9876 --rate 10000 --samples 100000 --warmup 5000
-# or one JSON object for a script:
-cargo run --release -p deepbook-bench --bin fix-bench -- --json ...
-```
-
-Every order it sends is an IOC buy at a price the book does not cross, so each
-is acknowledged and then cancelled: **the benchmark produces no trades.** These
-numbers describe the pipe — FIX decode, gateway, cluster replication, book
-insertion and cancel — and never the matcher. `fix-scenario` is the client that
-does cross, and checks each fill (see below).
-
-The one-click stack (driver + module + `engine-container` + `fix-gateway
---cluster`) prints the machine fingerprint and the result table:
-
-```bash
-deploy/bench.sh --rate 10000 --samples 20000 --warmup 2000
-deploy/bench.sh --journal-sync each ...   # the M1 durability policy
-deploy/bench.sh --tick-us 50 ...          # epoll poll ceiling; 200 µs default
-```
-
-`--journal-sync batch --journal-batch 64` (the script's default) batches the
-session journal and sequence-file syncs; a crash then loses at most 63
-outbound messages (ADR 0007). The default deployment keeps M1's
-`fdatasync`-per-message policy.
-
-The gateway runs on `epoll` by default and on `io_uring` with `--backend
-uring` (ADR 0009). The backend comparison is one command:
-
-```bash
-deploy/bench.sh --compare --rate 5000 --samples 20000 --warmup 2000
-```
-
-It runs `epoll, uring, uring, epoll` (ABBA), a separate gateway process and
-account per arm, and prints:
-
-| backend | p50 | p90 | p99 | p99.9 | completed |
-|---|---|---|---|---|---|
-| epoll | 311–312 µs | 313 µs | 339–403 µs | 1.6–6.0 ms | 20 000 / 20 000 |
-| io_uring | 112 µs | 112–113 µs | 123–175 µs | 0.6–1.2 ms | 20 000 / 20 000 |
-
-Both arms sustained 5 000 orders/s at a 5 k/s offered rate; the uring p50 is
-64% lower (median 112 µs against 311 µs). At this rate the epoll median is the
-uring median plus the 200 µs poll ceiling — the poll design, not the I/O path:
-at 10k/s the queue never empties and `--tick-us 50` and `--tick-us 200` give
-the same median (193 µs against 197 µs). The run takes about a minute because
-each arm waits out the consensus module's session timeout before the next.
-
-The same stack at a 10k/s offered rate, 20k samples, default 200 µs tick:
-
-| journal policy | achieved | p50 | p99 | p99.9 |
-|---|---|---|---|---|
-| `each` (M1) | 10.0k orders/s | 205 µs | 3.31 ms | 6.20 ms |
-| `batch 64` | 10.0k orders/s | 197 µs | 234 µs | 1.40 ms |
-
-Both policies keep up with the offered rate here, so batching buys the tail
-rather than the rate: p99 falls by 14× and p99.9 by 4.4×. (The WSL2 run of the
-same comparison also showed a throughput difference, 5.5k against 9.8k
-orders/s; it does not reproduce on this machine.) The 50k/s offered run still
-saturates below the offered rate — 45.9k orders/s with a 54 ms median backlog —
-reported as a backlog, not as a throughput.
-
-All numbers above are from the Linux bench machine (Intel i7-9700K, 8 CPUs,
-kernel 7.0.0-38-generic, `release` profile, deepmsg `4bddeef`, session
-directories on `/dev/shm`). Each run prints the machine fingerprint and the
-binary digests, and `bench.sh` refuses binaries that are not the pinned revision
-(`docs/deps.md`). The WSL2 numbers in earlier versions of this section are
-superseded.
-
-### DeepOUCH and the FIX-vs-OUCH ABBA (M7)
-
-`ouch-bench` is the DeepOUCH open-loop client; it shares the absolute-time
-scheduler and the histogram with `fix-bench` (t0 when the frame is queued for
-the socket, t1 at the first report for its `cl_ord_id`):
-
-```bash
-cargo run --release -p deepbook-bench --bin ouch-bench -- \
-  --connect 127.0.0.1:9880 --seat 1 --token <64 hex> \
-  --rate 5000 --samples 20000 --warmup 2000
-```
-
-`deploy/protocol-abba.sh` runs the pre-registered comparison against an
-already-running stack (one cluster, one container, `fix-gateway --seats` and
-`ouch-gateway --seats`): FIX → OUCH → OUCH → FIX, one JSON per arm, the
-FIX/FIX noise floor, and `--fix-cpus`/`--ouch-cpus` to pin each client.
-
-On the single-host e2e rig at 5 000 orders/s (20 000 samples) OUCH's p50 was
-245 µs against FIX's 309–312 µs, **21% lower**; p99 was 3.4% worse and
-`E[X | X < p99]` 5.7% lower. The p50 clears twice the FIX-vs-FIX noise floor
-(0.86%), but the preregistered `E[X]`/p99 gate is **not met**: at this point
-the protocol gain is diluted by the cluster, the event loop and the client's
-own cost. At 2 000 orders/s the arms are inside the noise floor. At 10 000
-orders/s the single-host stack tops out at about 7.8k orders/s with a ~0.11 s
-p50 — a capacity result, not a protocol measurement; pinning the processes
-and the multi-host run are the next capacity steps.
-
-These are single-host e2e numbers from 2026-11-28, not the bench machine's
-numbers above: different topology, separate binaries and no market data.
-
-### Dashboard and Grafana
+## Dashboard and Grafana
 
 The engine publishes its `BookUpdate`/`Trade` stream on the same deepmsg
 driver. `deepbook-admin` subscribes, mirrors the book and trade tape, and
@@ -553,106 +642,6 @@ docker compose -f deploy/docker-compose.monitoring.yml up -d
 The dashboard panels cover benchmark RTT/throughput, market-data rate, book
 levels and quantity, trades, and the cluster's commit position, snapshot count
 and role. ADR 0008 records the market-data wiring and the admin design.
-
-## FIX conformance
-
-```bash
-./tests/fix_conformance/run.sh
-```
-
-Starts the real gateway and drives it with QuickFIX/J and a byte-level probe:
-logon, order/report, an in-window resend with `43`/`122` and an admin gap fill,
-and an over-window `Logout`. The script fetches the QuickFIX/J jars into
-`target/quickfixj/` on first use; see
-[`tests/fix_conformance/README.md`](tests/fix_conformance/README.md).
-
-## Matching engine (M2)
-
-```bash
-cargo test -p deepbook-engine-core
-```
-
-`engine-core` is a pure state machine: the only ordering input is the log
-position, and every output is an event. Price-time matching runs over a slab
-and a **price band with a three-level radix-64 bitmap** (ADR 0011): each side
-is a contiguous `Box<[PriceLevel]>` over a 262,144-tick band (4 MiB per side)
-plus `l0`/`l1`/`l2` words, so the best price is three `tzcnt`/`lzcnt`s and
-opening a new level is an array write and a bit set. The duplicate-`ClOrdID`
-window's table rebuilds once live entries plus eviction tombstones reach 7/8
-of its slots, and its hash ends in a murmur-style mix: a long run of unique
-ids used to degrade from microseconds to minutes per command when the window
-rolled; one million commands now take 0.44–0.66 s. An order priced outside
-the band still rests, in a cold `BTreeMap` (`outlier_inserts` counts the one
-allocating path). When the last trade comes within 16,384 ticks of an edge,
-or leaves the band, the base moves once, aligned to 65,536 ticks, and is
-persisted in the engine snapshot (v3). It implements limit and market orders,
-DAY/GTC/IOC/FOK, cancel/replace (a same-price size reduction keeps queue
-priority), post-only, self-trade prevention (off, cancel resting, or reject
-taker), the common pre-trade limits, a bounded duplicate-`ClOrdID` window and
-end-of-day expiry of resting DAY orders (a logged `ExpireDayOrders` command
-offered by the cluster service at UTC midnight). A retry of an accepted order
-replays its original acknowledgement instead of rejecting it.
-
-The acceptance tests are in the crate:
-
-- `tests/differential.rs` runs proptest command streams through the slab engine
-  and a naive `Vec` oracle, comparing trades and the final book view.
-- `tests/allocation.rs` installs a counting allocator and asserts that
-  matching, canceling, opening a brand-new in-band level and rolling the
-  duplicate window allocate **zero** after warmup (out-of-band inserts are the
-  one counted exception).
-- Unit tests cover partial fills, price-time priority, market sweeps, TIF,
-  post-only, self-trade, replace priority, risk and replay determinism.
-
-Snapshot serialization and the cluster adapter are M4; market data is M3.
-
-## Market data (M3)
-
-```bash
-cargo test -p deepbook-marketdata
-
-# the driver loss-generator test (needs the deepmsg checkout and its binaries)
-DEEPBOOK_DEEPMSG_DIR=../deepmsg cargo test -p deepbook-marketdata \
-  --test deepmsg_loss -- --nocapture
-```
-
-`marketdata` has a producer-side `MarketDataService` and a consumer-side
-`Subscriber`:
-
-- one contiguous `md_seq` per symbol, assigned to every incremental (trade and
-  book update);
-- a bounded ring of recent incrementals and a level snapshot at the last
-  sequence;
-- a subscriber that ignores stale/duplicate messages, reports a hole, and
-  recovers through the request/response channel with either the missing
-  incrementals or a snapshot;
-- a versioned fixed wire frame (`marketdata::wire`), with a deepmsg transport
-  adapter (`marketdata::deepmsg`) and a `reliable=false` subscription for the
-  loss path.
-
-`tests/recovery.rs` drives a simulated lossy link (including a blackout longer
-than the ring), and `tests/deepmsg_loss.rs` starts the production media driver
-with `deepmsg.debug.send.data.loss.drop.every=4`, publishes 1024-byte frames,
-and proves the subscriber catches up with the same book. The driver test skips when the
-deepmsg checkout is absent, so the default workspace run needs no external
-build. ADR 0004 records the channel and recovery semantics.
-
-## Snapshots and cluster adapter
-
-`engine-core` has `Engine::snapshot()` / `Engine::restore()`:
-the snapshot preserves the slab slots, every slot's generation, the free-list
-order, the band levels and their base price (schema v3), the idempotency
-window, the DAY/GTC flag, the open-order counts and the kill switches. A
-restored engine has the same book hash and produces the same future order ids
-and events as the engine that wrote the snapshot.
-
-`engine-cluster` has the SBE `DBS2` snapshot record and, since M7, the `DBS3`
-envelope around it (seat pins, epochs, generations and outbox contents), the
-`EngineService` `ClusteredService` adapter (seat envelope command/event wire,
-per-account routing, the per-seat outbox, chunked snapshot write and restore)
-and the `engine-container` binary. The gateway's cluster client
-and the process-based single-node kill/restart e2e are covered above; ADR
-0005, ADR 0006 and ADR 0012 record the decisions.
 
 ## Dependency on deepmsg
 

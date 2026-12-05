@@ -11,7 +11,7 @@ FIX or DeepOUCH client → gateway → replicated log → risk → matching →
 execution reports → market data → snapshot/recovery, with a client-side RTT
 number and a replay that produces the same state twice.
 
-> Status: **M0–M6 merged, and the seat work (M7).** The FIX session,
+> Status: **M0–M8 merged.** The FIX session,
 > epoll/io_uring acceptor, engine seam, matching engine, market-data channels
 > and dashboard are in place. M4 adds engine snapshot/restore, the
 > `ClusteredService` adapter and `engine-container`, the gateway's
@@ -27,6 +27,12 @@ number and a replay that produces the same state twice.
 > same deterministic engine and projects fills, order events, BBO and L2 depth
 > into QuestDB.
 
+Jump to: [Matching engine](#matching-engine-m2) ·
+[Cluster mode](#cluster-mode-m4) ·
+[Multi-seat & DeepOUCH](#multi-seat-routing-and-deepouch-m7) ·
+[Time-series archive (M8)](#time-series-archive-m8) ·
+[Benchmark](#benchmark-m5)
+
 ## What deepmsg provides, and what deepbook brings
 
 deepmsg is the infrastructure: a media driver, client, archive, and a Rust port
@@ -41,7 +47,7 @@ deepbook  ──▶  deepmsg
 - deepmsg owns ordering, the replicated log, snapshots, recovery, transport,
   and cluster membership.
 - deepbook owns the order book, matching, risk, the FIX and DeepOUCH sessions,
-  market data, and the UI.
+  market data, the out-of-process QuestDB analytical projection, and the UI.
 
 The matching engine is a pure state machine (`engine-core`) that depends only
 on `types`; the cluster adapter (`engine-cluster`) is the only crate that knows
@@ -53,19 +59,20 @@ about `deepmsg-cluster-service`.
 FIX client  ──TCP──▶ fix-gateway  ──┐
 OUCH client ──TCP──▶ ouch-gateway ──┴──▶ deepmsg cluster (log / consensus)
                                                  │
-                                                 ▼
-                                       engine (ClusteredService)
-                                                 │
-                                                 ▼
-                                           market-data ──▶ UI / recovery
+                    ┌────────────────────────────┴────────────────────────┐
+                    ▼                                                     ▼
+          engine (ClusteredService)                  deepmsg Archive (log + snapshots)
+                    │                                                     │ replay
+                    ▼                                                     ▼
+              market-data ──▶ UI / recovery                 questdb-sink ──▶ QuestDB
 ```
 
 Cluster egress returns through the same gateway connections. A single-node
 cluster is the default deployment. The archive side is separate: the consensus
 log recording and the service snapshots are replayed by `questdb-sink` into
-QuestDB (M8, below), and nothing on the matching path talks to it. Three nodes
-are used only for the failover demo; a single node is a first-class
-configuration (quorum of one), not a degraded mode.
+QuestDB ([M8](#time-series-archive-m8)), and nothing on the matching path
+talks to it. Three nodes are used only for the failover demo; a single node is
+a first-class configuration (quorum of one), not a degraded mode.
 
 ## Design
 
@@ -337,8 +344,10 @@ rather than decoding a report stream.
   [`deploy/questdb/queries_tca.sql`](deploy/questdb/queries_tca.sql).
 - Every row carries the engine's own identity — `(ts, log_pos, event_seq)` for
   order rows and `(ts, symbol, md_seq)` for market rows — and those are the
-  tables' `DEDUP UPSERT` keys. A replay after a crash rewrites the same keys,
-  so a killed sink converges to the same rows.
+  tables' `DEDUP UPSERT` keys. A replay after a **sink or server process
+  crash** (`SIGKILL`) rewrites the same keys, so a killed sink converges to the
+  same rows. An acknowledged HTTP ILP batch is in the server's WAL, which is
+  not the same promise as an `fsync` across a host power loss.
 - A replay to a container snapshot's position reproduces the container's
   `book_hash`; the ignored integration test checks that against a retained
   cluster run. The newest term's committed bound comes from the local CnC
@@ -354,8 +363,15 @@ target/release/questdb-sink --cluster-dir <cluster dir> --aeron-dir <aeron dir> 
   --questdb 'http::addr=127.0.0.1:9000;protocol_version=2;'
 # without --questdb it is a dry run: every row is encoded, nothing is sent
 deploy/questdb/demo.sh <cluster dir> <aeron dir>   # schema, replay, TCA answers
-deploy/questdb/chaos.sh <cluster dir> <aeron dir> <to> 3   # kill, restart, compare
+# <to-position> is the committed log position the replay stops at
+deploy/questdb/chaos.sh <cluster dir> <aeron dir> <to-position> 3   # kill, restart, compare
 ```
+
+`questdb-sink` reads the same `-Ddeepbook.engine.*`, `-Ddeepbook.risk.*` and
+`-Ddeepbook.seats` settings as `engine-container` (flags or a property file).
+Those are deployment configuration, not log state: a replay with different
+risk limits or a different seat registry can gate commands differently, so
+pass the container's configuration to the sink as well.
 
 Measured on the single-host rig (`release`, 8 CPUs) with a synthetic log of one
 million takes against one resting order (6.1M rows, 1M fills):
@@ -621,7 +637,7 @@ and proves the subscriber catches up with the same book. The driver test skips w
 deepmsg checkout is absent, so the default workspace run needs no external
 build. ADR 0004 records the channel and recovery semantics.
 
-## Cluster integration (M4)
+## Snapshots and cluster adapter
 
 `engine-core` has `Engine::snapshot()` / `Engine::restore()`:
 the snapshot preserves the slab slots, every slot's generation, the free-list
@@ -634,10 +650,9 @@ and events as the engine that wrote the snapshot.
 envelope around it (seat pins, epochs, generations and outbox contents), the
 `EngineService` `ClusteredService` adapter (seat envelope command/event wire,
 per-account routing, the per-seat outbox, chunked snapshot write and restore)
-and the `engine-container` binary. `DBS3` still reads the legacy bare
-`DBS1`/`DBS2` and the `MDS1`-prefixed records. The gateway's cluster client
-and the process-based single-node kill/restart e2e are covered above; ADR
-0005, ADR 0006 and ADR 0012 record the decisions.
+and the `engine-container` binary. The gateway's cluster client and the
+process-based single-node kill/restart e2e are covered above; ADR 0005, ADR
+0006 and ADR 0012 record the decisions.
 
 ## Dependency on deepmsg
 

@@ -65,4 +65,7 @@ for n, stmt in enumerate([s.strip() for s in '\n'.join(lines).split(';') if s.st
     except urllib.error.HTTPError as error:
         print(f"demo: query {n}: {error.code} {error.read().decode()[:300]}")
 PY
+echo "demo: queries 1 and 2 are windowed to the last hour; a synthetic archive's
+cluster clock is fixed, so those two can be empty there while query 3 reports
+its counts"
 echo "demo: open $URL for the console"

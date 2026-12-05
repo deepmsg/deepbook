@@ -22,7 +22,10 @@ number and a replay that produces the same state twice.
 > market-data → admin → WebSocket/Grafana path (ADR 0008). M6 replaces the
 > book with a price band and a radix-64 bitmap (ADR 0011). M7 adds the
 > per-seat outbox and `DBS3` snapshots, multi-seat FIX routing and the
-> DeepOUCH/1.0 `ouch-gateway` (ADR 0012).
+> DeepOUCH/1.0 `ouch-gateway` (ADR 0012). M8 adds `questdb-sink`, an
+> out-of-process tailer that replays the recorded consensus log through the
+> same deterministic engine and projects fills, order events, BBO and L2 depth
+> into QuestDB.
 
 ## What deepmsg provides, and what deepbook brings
 
@@ -58,9 +61,11 @@ OUCH client ──TCP──▶ ouch-gateway ──┴──▶ deepmsg cluster (
 ```
 
 Cluster egress returns through the same gateway connections. A single-node
-cluster is the default deployment. Three nodes are used only for
-the failover demo; a single node is a first-class configuration (quorum of one),
-not a degraded mode.
+cluster is the default deployment. The archive side is separate: the consensus
+log recording and the service snapshots are replayed by `questdb-sink` into
+QuestDB (M8, below), and nothing on the matching path talks to it. Three nodes
+are used only for the failover demo; a single node is a first-class
+configuration (quorum of one), not a degraded mode.
 
 ## Design
 
@@ -84,10 +89,11 @@ crates/
   http/            the admin's HTTP/1.1 server
   codec/snapshot/  generated SBE codec for the engine snapshot record
   bench/           open-loop client, latency harness
+  questdb-sink/    M8: archive tailer projecting the log into QuestDB
   spike/           cluster checks: process control, latency, recovery
   ui/              static dashboard (not a workspace member)
 schemas/           SBE XML
-deploy/            compose, bind-core scripts, spike scripts
+deploy/            compose, bind-core scripts, spike scripts, QuestDB schema/queries
 docs/              ADRs and dependency notes
 tests/             integration / conformance / differential / replay
 ```
@@ -103,7 +109,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 just check
 ```
 
-Toolchain: Rust 1.95.0 (`rust-toolchain.toml`), edition 2024, MSRV 1.85.
+Toolchain: Rust 1.95.0 (`rust-toolchain.toml`), edition 2024, MSRV 1.91
+(`questdb-rs` 7.3 is the highest requirement).
 
 The cluster tests and the benchmark also start deepmsg's binaries as processes.
 `just deps` builds them from the revision `Cargo.toml` pins and records it in a
@@ -313,6 +320,71 @@ legacy bare `DBS1`/`DBS2` and the `MDS1`-prefixed records. The ignored
 cross-gateway e2e, `a_fix_maker_and_an_ouch_taker_meet_across_two_gateways`,
 rests a FIX order and crosses it from an OUCH seat.
 
+## Time-series archive (M8)
+
+`questdb-sink` is a separate process. It replays a recorded deepmsg consensus
+log through the same deterministic engine the container runs, and projects the
+engine's events into QuestDB. The matching path never talks to it.
+
+The archive is the only source: it holds the consensus log recording and the
+service snapshots, not egress, so the sink re-derives every event from ingress
+rather than decoding a report stream.
+
+- Four tables — `deepbook_fills`, `deepbook_order_events`, `deepbook_bbo` and
+  `deepbook_l2_book`. The DDL and its dedup keys are in
+  [`deploy/questdb/schema.sql`](deploy/questdb/schema.sql); the TCA queries
+  (100 ms markout with `ASOF JOIN`, OHLCV/VWAP with `SAMPLE BY`) are in
+  [`deploy/questdb/queries_tca.sql`](deploy/questdb/queries_tca.sql).
+- Every row carries the engine's own identity — `(ts, log_pos, event_seq)` for
+  order rows and `(ts, symbol, md_seq)` for market rows — and those are the
+  tables' `DEDUP UPSERT` keys. A replay after a crash rewrites the same keys,
+  so a killed sink converges to the same rows.
+- A replay to a container snapshot's position reproduces the container's
+  `book_hash`; the ignored integration test checks that against a retained
+  cluster run. The newest term's committed bound comes from the local CnC
+  commit-position counter, and a term that cannot be proven committed is
+  refused rather than projected speculatively.
+
+Run it (the full recipe, including the no-Docker QuestDB start, is
+[`deploy/questdb/README.md`](deploy/questdb/README.md)):
+
+```bash
+cargo build --release -p deepbook-questdb-sink
+target/release/questdb-sink --cluster-dir <cluster dir> --aeron-dir <aeron dir> \
+  --questdb 'http::addr=127.0.0.1:9000;protocol_version=2;'
+# without --questdb it is a dry run: every row is encoded, nothing is sent
+deploy/questdb/demo.sh <cluster dir> <aeron dir>   # schema, replay, TCA answers
+deploy/questdb/chaos.sh <cluster dir> <aeron dir> <to> 3   # kill, restart, compare
+```
+
+Measured on the single-host rig (`release`, 8 CPUs) with a synthetic log of one
+million takes against one resting order (6.1M rows, 1M fills):
+
+| what | result |
+|---|---|
+| projection, one core, no database | 6.1M rows in 4.2 s = **1.44M rows/s** |
+| end-to-end HTTP ILP into a colocated QuestDB | **406K rows/s** (sink CPU 4.8 s of 15.0 s) |
+| catch-up after the server was frozen 5 s | 17 s for 6.1M rows |
+| three SIGKILLs during the projection | final table counts equal the baseline exactly |
+
+The hot-path isolation is measured, not assumed: with QuestDB stopped with
+`SIGSTOP` and the sink blocked on its flush, the FIX benchmark's p99 was
+215 µs against a 265–292 µs baseline; with QuestDB ingesting on the same
+8-core host, p99 rose to 7.6 ms. That is host CPU contention, not a
+sink/cluster interaction, so the strict "within 1%" claim needs a separate host
+or a cgroup for the projection.
+
+The synthetic generator (`crates/questdb-sink/tests/synthetic_log.rs`) writes a
+real archive recording of a `SessionOpen`, two `BindSeat`s and N `SeatCommand`s,
+so the sink cannot tell it from a cluster's own recording. QuestDB 10.2.0
+requires Java 25; on a Java 21 host 9.2.2 has the same array, nanosecond and
+dedup surface. Both were validated, including a full re-send under `DEDUP`.
+
+Known debt: a `DBS3` snapshot does not carry `seat -> cluster_session_id`
+bindings, so a sink starting from a mid-stream snapshot needs a binding
+pre-pass or a `DBS4` snapshot. This version replays from genesis and refuses a
+log whose earliest term starts mid-history.
+
 ## Benchmark (M5)
 
 `fix-bench` is an open-loop FIX client. It queues IOC buys at absolute send
@@ -489,7 +561,11 @@ position, and every output is an event. Price-time matching runs over a slab
 and a **price band with a three-level radix-64 bitmap** (ADR 0011): each side
 is a contiguous `Box<[PriceLevel]>` over a 262,144-tick band (4 MiB per side)
 plus `l0`/`l1`/`l2` words, so the best price is three `tzcnt`/`lzcnt`s and
-opening a new level is an array write and a bit set. An order priced outside
+opening a new level is an array write and a bit set. The duplicate-`ClOrdID`
+window's table rebuilds once live entries plus eviction tombstones reach 7/8
+of its slots, and its hash ends in a murmur-style mix: a long run of unique
+ids used to degrade from microseconds to minutes per command when the window
+rolled; one million commands now take 0.44–0.66 s. An order priced outside
 the band still rests, in a cold `BTreeMap` (`outlier_inserts` counts the one
 allocating path). When the last trade comes within 16,384 ticks of an edge,
 or leaves the band, the base moves once, aligned to 65,536 ticks, and is

@@ -232,10 +232,10 @@ impl Session {
     /// The next report, recording its trade.
     fn read(&mut self, timeout: Duration) -> Result<Option<ExecutionReport>, String> {
         let report = self.fix.read_report(timeout)?;
-        if let Some(report) = &report {
-            if report.exec_type == ExecType::Trade {
-                *self.trades.entry(report.cl_ord_id.clone()).or_default() += 1;
-            }
+        if let Some(report) = &report
+            && report.exec_type == ExecType::Trade
+        {
+            *self.trades.entry(report.cl_ord_id.clone()).or_default() += 1;
         }
         Ok(report)
     }
@@ -334,10 +334,10 @@ impl Gateway {
         let mut child = spawn(&binary, &arguments, &log)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(&log) {
-                if text.contains("listening on") {
-                    return Ok(Self { child, address });
-                }
+            if let Ok(text) = std::fs::read_to_string(&log)
+                && text.contains("listening on")
+            {
+                return Ok(Self { child, address });
             }
             if let Some(status) = child
                 .try_wait()

@@ -521,22 +521,21 @@ impl EventSource for SeatFixEngine {
         }
         let mut acks = Vec::new();
         for seat_id in &seat_ids {
-            if let Some(runtime) = self.runtime_mut(*seat_id) {
-                if let Ok(Some(ack)) = runtime.session.ack_due(runtime.returned_seq) {
-                    acks.push(ack);
-                }
+            if let Some(runtime) = self.runtime_mut(*seat_id)
+                && let Ok(Some(ack)) = runtime.session.ack_due(runtime.returned_seq)
+            {
+                acks.push(ack);
             }
         }
         for ack in acks {
             self.cluster.ack(ack.seat_id, ack.epoch, ack.up_to_seq);
         }
         if let Some((event, seat_seq)) = self.events.pop_front() {
-            if seat_seq > 0 {
-                if let Some(seat_id) = self.keys.get(&event.session).copied() {
-                    if let Some(runtime) = self.runtime_mut(seat_id) {
-                        runtime.returned_seq = seat_seq;
-                    }
-                }
+            if seat_seq > 0
+                && let Some(seat_id) = self.keys.get(&event.session).copied()
+                && let Some(runtime) = self.runtime_mut(seat_id)
+            {
+                runtime.returned_seq = seat_seq;
             }
             return Some(event);
         }
@@ -568,14 +567,12 @@ impl EventSource for SeatFixEngine {
             }
         }
         let popped = self.events.pop_front();
-        if let Some((event, seat_seq)) = &popped {
-            if *seat_seq > 0 {
-                if let Some(seat_id) = self.keys.get(&event.session).copied() {
-                    if let Some(runtime) = self.runtime_mut(seat_id) {
-                        runtime.returned_seq = *seat_seq;
-                    }
-                }
-            }
+        if let Some((event, seat_seq)) = &popped
+            && *seat_seq > 0
+            && let Some(seat_id) = self.keys.get(&event.session).copied()
+            && let Some(runtime) = self.runtime_mut(seat_id)
+        {
+            runtime.returned_seq = *seat_seq;
         }
         popped.map(|(event, _)| event)
     }

@@ -150,27 +150,27 @@ pub fn run(config: Config, bids: usize) -> Result<(), String> {
 
     loop {
         connected.poll();
-        if new_leader.is_none() {
-            if let Some(candidate) = cluster.agreed_leader() {
-                elected_at = Some(Instant::now());
-                elected = Instant::now().duration_since(killed_at);
-                println!(
-                    "gate4: new_leader={candidate} elected={:.1}ms sessions={:?} client_session={}",
-                    millis(elected),
-                    cluster.session_ids(candidate),
-                    connected.session.cluster_session_id()
-                );
-                new_leader = Some(candidate);
-            }
+        if new_leader.is_none()
+            && let Some(candidate) = cluster.agreed_leader()
+        {
+            elected_at = Some(Instant::now());
+            elected = Instant::now().duration_since(killed_at);
+            println!(
+                "gate4: new_leader={candidate} elected={:.1}ms sessions={:?} client_session={}",
+                millis(elected),
+                cluster.session_ids(candidate),
+                connected.session.cluster_session_id()
+            );
+            new_leader = Some(candidate);
         }
-        if told.is_none() {
-            if let Some(at) = connected.arrivals.borrow().new_leader_at {
-                told = Some(at.duration_since(killed_at));
-                println!(
-                    "gate4: client told about the new leader at {:.1}ms",
-                    millis(told.unwrap_or_default())
-                );
-            }
+        if told.is_none()
+            && let Some(at) = connected.arrivals.borrow().new_leader_at
+        {
+            told = Some(at.duration_since(killed_at));
+            println!(
+                "gate4: client told about the new leader at {:.1}ms",
+                millis(told.unwrap_or_default())
+            );
         }
         if new_leader.is_some() && told.is_some() {
             break;

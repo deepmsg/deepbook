@@ -390,8 +390,7 @@ impl Mapper {
         if bucket != self.last_l2_bucket {
             self.last_l2_bucket = bucket;
             if service.top_levels(self.config.depth, &mut self.bids, &mut self.asks)
-                && !self.bids.is_empty()
-                && !self.asks.is_empty()
+                && (!self.bids.is_empty() || !self.asks.is_empty())
             {
                 self.bid_prices.clear();
                 self.bid_sizes.clear();

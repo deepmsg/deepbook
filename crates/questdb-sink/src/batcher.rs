@@ -347,6 +347,23 @@ mod tests {
     }
 
     #[test]
+    fn a_transport_without_per_batch_acks_is_refused() {
+        let error = Batcher::new(
+            &BatchConfig {
+                questdb: Some("tcp::addr=127.0.0.1:9009;".to_owned()),
+                ..BatchConfig::default()
+            },
+            None,
+        )
+        .err()
+        .expect("a TCP configuration is refused");
+        assert!(
+            error.contains("http"),
+            "the refusal names the transport: {error}"
+        );
+    }
+
+    #[test]
     fn explicit_flush_advances_the_interval() {
         let mut batcher = batcher();
         batcher.buffer().table("t").expect("table");

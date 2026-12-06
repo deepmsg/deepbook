@@ -45,6 +45,12 @@ pub struct SinkConfig {
     pub recent_capacity: usize,
     /// The cluster id the CnC commit-position counter is labelled with.
     pub cluster_id: u32,
+    /// Tail the log instead of replaying once and exiting.
+    pub follow: bool,
+    /// How long to sleep when the follow loop has no work.
+    pub follow_idle: Duration,
+    /// How often the follow loop writes a progress line.
+    pub progress_interval: Duration,
 }
 
 /// The usage text.
@@ -69,6 +75,9 @@ Usage: questdb-sink [options] [-Dname=value ...] [properties file ...]
   --batch-rows N                    default 4096
   --flush-ms N                      default 5
   --symbol NAME                     value of the symbol column
+  --follow                          tail the log instead of replaying once
+  --follow-idle-ms N                sleep when caught up (default 1)
+  --progress-ms N                   progress line interval (default 1000)
   --help                            print this message
 
 Engine and risk settings are the container's: deepbook.engine.*, deepbook.risk.*
@@ -99,6 +108,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<SinkConfig, Stri
         if arg == "--help" {
             println!("{USAGE}");
             return Err("help".to_owned());
+        }
+        if arg == "--follow" {
+            properties.put("deepbook.m8.follow", "true".to_owned());
+            continue;
         }
         if !arg.starts_with("--") {
             properties
@@ -133,6 +146,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<SinkConfig, Stri
             "--batch-rows" => "deepbook.m8.batch-rows",
             "--flush-ms" => "deepbook.m8.flush-ms",
             "--symbol" => "deepbook.m8.symbol-name",
+            "--follow-idle-ms" => "deepbook.m8.follow-idle-ms",
+            "--progress-ms" => "deepbook.m8.progress-ms",
             other => return Err(format!("unknown option '{other}'\n\n{USAGE}")),
         };
         properties.put(key, value);
@@ -204,6 +219,19 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<SinkConfig, Stri
         to: optional_number(&properties, "deepbook.m8.to")?,
         recent_capacity,
         cluster_id: number(&properties, "deepbook.m8.cluster-id", 0_u32)?,
+        follow: properties
+            .get("deepbook.m8.follow")
+            .is_some_and(|value| value == "true" || value == "1"),
+        follow_idle: Duration::from_millis(number(
+            &properties,
+            "deepbook.m8.follow-idle-ms",
+            1_u64,
+        )?),
+        progress_interval: Duration::from_millis(number(
+            &properties,
+            "deepbook.m8.progress-ms",
+            1_000_u64,
+        )?),
     })
 }
 

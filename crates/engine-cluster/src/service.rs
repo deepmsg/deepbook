@@ -342,7 +342,11 @@ impl EngineService {
         self.metrics.note_applied(log_pos);
         for event in &events {
             match event {
-                Event::Trade(_) => self.metrics.note_filled(),
+                Event::Trade(trade) => {
+                    self.metrics.note_filled();
+                    self.metrics
+                        .note_filled_qty(u64::try_from(trade.qty).unwrap_or(0));
+                }
                 Event::CancelReject(_) => self.metrics.note_rejected(),
                 Event::ExecutionReport(report) if report.exec_type == ExecType::Rejected => {
                     self.metrics.note_rejected();
@@ -697,6 +701,7 @@ impl EngineService {
 
     /// Apply the per-seat and global outbox budgets (ADR 0012 §3.6).
     fn enforce_outbox_limits(&mut self) {
+        self.note_outbox_metrics();
         let over: Vec<u16> = self
             .seats
             .iter()
@@ -713,6 +718,21 @@ impl EngineService {
         for seat_id in victims {
             self.overflow_seat(seat_id);
         }
+        self.note_outbox_metrics();
+    }
+
+    fn note_outbox_metrics(&self) {
+        let current = total_buffered_bytes(self.seats.values());
+        let high_water = self
+            .seats
+            .values()
+            .map(SeatOutbox::buffered_bytes)
+            .max()
+            .unwrap_or(0);
+        self.metrics.note_outbox(
+            i64::try_from(current).unwrap_or(i64::MAX),
+            u64::try_from(high_water).unwrap_or(u64::MAX),
+        );
     }
 
     fn overflow_seat(&mut self, seat_id: u16) {
@@ -747,6 +767,7 @@ impl EngineService {
             ask_levels: view.asks.len() as u64,
             bid_qty: view.bids.iter().map(|level| level.qty).sum(),
             ask_qty: view.asks.iter().map(|level| level.qty).sum(),
+            hash: self.engine.book_hash(),
             md_seq: i64::try_from(view.md_seq).unwrap_or(i64::MAX),
         });
     }

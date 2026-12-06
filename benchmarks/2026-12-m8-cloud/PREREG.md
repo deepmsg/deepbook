@@ -7,8 +7,10 @@
 
 - Hosts: 5 x `c9i.8xlarge` spot, 16 physical cores / SMT off / 64 GiB;
   node0/1/2 members, node3 gateways+load, Jumpbox QuestDB+controller.
-- deepmsg pin: `<fill before run>` (must include #189, #190, #191).
-- deepbook commit: `<fill before run>`.
+- deepmsg pin: `98f4ed0` (the image clean-to-target #189, the send batch
+  #190, the conductor-side image cleaning #191).
+- deepbook commit: `8cf5acb` plus the campaign's uncommitted working tree
+  (see Deviations).
 - Disks: members 200 GiB, node3 100 GiB, Jumpbox 300 GiB (same-config hosts;
   the system ESSD is the only disk).
 - No real-time dashboard; readouts only.
@@ -57,3 +59,17 @@ no sink progress, or no `Cluster election count` is a **FAIL**, not a pass.
 
 Record every deviation here with time and reason. Do not change the gates
 after the run.
+
+- 2026-12-06 15:35 CST: preflight and the P1 discovery started before the
+  pin and commit fields above were filled and committed. The gates and the
+  rate-selection rule were not changed; the fields were filled from the
+  deployed tree after P1 began. Run id `20261206-1535-m8`.
+- 2026-12-06: the binaries are built from deepbook `8cf5acb` plus the
+  campaign's uncommitted working tree. The engine, bench and sink binaries
+  come from the package built at 12:52 CST; node3's gateway binaries were
+  rebuilt at 15:23 CST with the seat-journal discard fix (the change proposed
+  in PR #48): `ouch-gateway` sha256
+  `f01fa7ca41176b05a57a48a3503fc3be33d54ddd4fefd511efb70147bb92adcf`,
+  `fix-gateway` sha256
+  `738d8e6b9f78e28b8048b2ffbe1306a8ff8213c606a6aa707f0f9b078b42d3b9`.
+

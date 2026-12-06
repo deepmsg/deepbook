@@ -718,7 +718,7 @@ impl SeatGateway {
                 .unbind_seat(bound.seat_id, bound.epoch, unbind_reasons::CLIENT_CLOSED);
             return;
         };
-        let ready = {
+        let (ready, discarded) = {
             let Some(connection) = self.connections.get_mut(&id) else {
                 return;
             };
@@ -729,7 +729,10 @@ impl SeatGateway {
                 Ok(outcome) => {
                     connection.catchup_target = outcome.next_seq;
                     connection.state = ConnState::CatchingUp;
-                    session.last_applied_seq().saturating_add(1) >= outcome.next_seq
+                    (
+                        session.last_applied_seq().saturating_add(1) >= outcome.next_seq,
+                        outcome.discarded_journal,
+                    )
                 }
                 Err(error) => {
                     eprintln!("ouch-gateway: seat {} bound: {error}", bound.seat_id);
@@ -738,6 +741,9 @@ impl SeatGateway {
                 }
             }
         };
+        if discarded {
+            self.metrics.note_seat_journal_discarded();
+        }
         if ready {
             self.finish_catchup(id);
         }
@@ -846,8 +852,8 @@ impl SeatGateway {
         let login = {
             let Some(session) = self
                 .connections
-                .get(&id)
-                .and_then(|connection| connection.session.as_ref())
+                .get_mut(&id)
+                .and_then(|connection| connection.session.as_mut())
             else {
                 return;
             };

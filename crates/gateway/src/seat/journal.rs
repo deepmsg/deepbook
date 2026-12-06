@@ -77,6 +77,13 @@ impl std::error::Error for SeatJournalError {
 pub struct SeatJournal {
     path: PathBuf,
     file: File,
+    /// Records appended since the last flush, as `seat_seq | length | frame`.
+    ///
+    /// The archive writes one block per `pwrite`; the journal's records are
+    /// small and frequent (240k/s at 120k orders/s), so writing each one with
+    /// its 12-byte header was three syscalls per record. The buffer turns a
+    /// `sync_every` batch into one `write_all`.
+    write_buf: Vec<u8>,
     oldest: Option<u64>,
     next: u64,
     sync_every: u32,
@@ -143,12 +150,39 @@ impl SeatJournal {
         Ok(Self {
             path,
             file,
+            write_buf: Vec::new(),
             oldest,
             next,
             sync_every: sync_every.max(1),
             unsynced: 0,
             synced: next.saturating_sub(1),
         })
+    }
+
+    /// Open a fresh journal for `generation`, removing any file an earlier
+    /// cluster instance left under the same name.
+    ///
+    /// Generations are assigned by the seat outbox and start again at one with
+    /// a fresh engine, while the journal directory outlives the gateway. A
+    /// same-generation journal can therefore hold a previous instance's
+    /// frames; both seat sessions detect that case and discard it here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn reset(
+        directory: impl AsRef<Path>,
+        generation: u64,
+        sync_every: u32,
+    ) -> Result<Self, SeatJournalError> {
+        let directory = directory.as_ref();
+        let path = directory.join(format!("gen-{generation}.journal"));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(SeatJournalError::Io { path, source }),
+        }
+        Self::open_with_sync(directory, generation, sync_every)
     }
 
     /// The file path.
@@ -193,14 +227,9 @@ impl SeatJournal {
         }
         let length = u32::try_from(frame.len())
             .map_err(|_| SeatJournalError::Corrupt("frame is larger than u32".to_owned()))?;
-        self.file
-            .write_all(&seat_seq.to_le_bytes())
-            .and_then(|()| self.file.write_all(&length.to_le_bytes()))
-            .and_then(|()| self.file.write_all(frame))
-            .map_err(|source| SeatJournalError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+        self.write_buf.extend_from_slice(&seat_seq.to_le_bytes());
+        self.write_buf.extend_from_slice(&length.to_le_bytes());
+        self.write_buf.extend_from_slice(frame);
         self.next = seat_seq.saturating_add(1);
         self.unsynced = self.unsynced.saturating_add(1);
         if self.sync_every <= 1 || self.unsynced >= self.sync_every {
@@ -221,6 +250,15 @@ impl SeatJournal {
     ///
     /// [`SeatJournalError`] for an I/O failure.
     pub fn sync(&mut self) -> Result<(), SeatJournalError> {
+        if !self.write_buf.is_empty() {
+            self.file
+                .write_all(&self.write_buf)
+                .map_err(|source| SeatJournalError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+            self.write_buf.clear();
+        }
         if self.unsynced == 0 {
             self.synced = self.synced.max(self.next.saturating_sub(1));
             return Ok(());
@@ -278,6 +316,21 @@ impl SeatJournal {
             offset = end;
         }
         Ok(out)
+    }
+}
+
+impl Drop for SeatJournal {
+    /// Put the unsynced tail in the file before the process buffer goes.
+    ///
+    /// The file content is what a later `open`/`latest` scans; a graceful
+    /// session close must not leave appended records only in this buffer. The
+    /// durability is still the acknowledgement's business (`sync`), so this is
+    /// a write, not a `sync_data`.
+    fn drop(&mut self) {
+        if !self.write_buf.is_empty() {
+            let _ = self.file.write_all(&self.write_buf);
+            self.write_buf.clear();
+        }
     }
 }
 

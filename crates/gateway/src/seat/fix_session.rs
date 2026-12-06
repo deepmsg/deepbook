@@ -197,7 +197,39 @@ impl FixSeatSession {
                 found: bound.seat_id,
             });
         }
-        let journal = SeatJournal::open_with_sync(&self.config.journal_dir, bound.generation, 64)?;
+        let mut journal =
+            SeatJournal::open_with_sync(&self.config.journal_dir, bound.generation, 64)?;
+        // A journal cannot be ahead of the engine that owns the generation: the
+        // engine has never allocated those sequences. Generations restart at one
+        // with a fresh engine, while the journal directory outlives it (on the
+        // benchmark rigs `/dev/shm` survives `run-cluster.sh down/up`). Adopting
+        // that journal makes every new event a duplicate: no frame reaches the
+        // client and no acknowledgement frees the outbox, which then overflows.
+        let mut discarded = false;
+        if bound.resynced {
+            // The engine rotated to this generation for the resync, so it must
+            // start empty. A file with this number can only be a previous
+            // cluster instance's; adopting it would leave the session waiting
+            // for sequences the resync skips. (`latest()` can pick such a stale
+            // file for the bind, which is what produces the resync in the first
+            // place.)
+            eprintln!(
+                "gateway: seat {} resynced to generation {}; discarding its journal",
+                bound.seat_id, bound.generation
+            );
+            journal = SeatJournal::reset(&self.config.journal_dir, bound.generation, 64)?;
+            discarded = true;
+        } else if journal.next_seq() > bound.next_seq {
+            eprintln!(
+                "gateway: seat {} generation {} journal next {} is ahead of the bound next {}; discarding the journal",
+                bound.seat_id,
+                bound.generation,
+                journal.next_seq(),
+                bound.next_seq
+            );
+            journal = SeatJournal::reset(&self.config.journal_dir, bound.generation, 64)?;
+            discarded = true;
+        }
         self.last_applied_seq = journal.oldest_seq().map_or_else(
             || bound.replay_from_seq.saturating_sub(1),
             |_| journal.next_seq().saturating_sub(1),
@@ -215,6 +247,7 @@ impl FixSeatSession {
             replay_from_seq: bound.replay_from_seq,
             next_seq: bound.next_seq,
             resynced: bound.resynced,
+            discarded_journal: discarded,
         })
     }
 
@@ -433,6 +466,95 @@ mod tests {
         assert_eq!(report.exec_type, FixExecType::New);
         assert_eq!(report.symbol, "AAPL");
         assert_eq!(session.last_applied_seq(), 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_journal_ahead_of_the_engine_is_discarded() {
+        let directory = directory();
+        let mut previous = FixSeatSession::new(config(&directory), 1, "AAPL");
+        previous.on_seat_bound(bound()).expect("bind");
+        let payload = event_bytes(ExecType::New);
+        for seq in 1..=2 {
+            previous
+                .on_event(&event(seq, &payload, false))
+                .expect("event");
+        }
+        // The journal holds a sync batch in process memory; dropping the
+        // session flushes it, which is what a graceful close does.
+        drop(previous);
+
+        // A fresh engine restarts the generation at one; the directory still
+        // holds the previous instance's frames. The bind must start a new
+        // journal rather than adopt a sequence the engine never allocated.
+        let mut session = FixSeatSession::new(config(&directory), 1, "AAPL");
+        let outcome = session
+            .on_seat_bound(SeatBound {
+                seat_id: 3,
+                epoch: 1,
+                generation: 1,
+                replay_from_seq: 1,
+                next_seq: 1,
+                resynced: false,
+            })
+            .expect("bind over a stale journal");
+        assert_eq!(outcome.next_seq, 1);
+        assert!(outcome.discarded_journal);
+        assert_eq!(session.last_applied_seq(), 0);
+        let outcome = session.on_event(&event(1, &payload, false)).expect("event");
+        let FixEventOutcome::Message { seat_seq, .. } = outcome else {
+            panic!("expected a message");
+        };
+        assert_eq!(seat_seq, 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_resync_discards_the_generations_stale_journal() {
+        let directory = directory();
+        let payload = event_bytes(ExecType::New);
+        // Generation 2 already exists on disk from an earlier instance.
+        let mut previous = FixSeatSession::new(config(&directory), 1, "AAPL");
+        previous
+            .on_seat_bound(SeatBound {
+                seat_id: 3,
+                epoch: 1,
+                generation: 2,
+                replay_from_seq: 1,
+                next_seq: 1,
+                resynced: false,
+            })
+            .expect("bind");
+        for seq in 1..=2 {
+            let mut event = event(seq, &payload, false);
+            event.epoch = 1;
+            event.generation = 2;
+            previous.on_event(&event).expect("event");
+        }
+
+        // The engine rotated to generation 2 for a resync; the file is stale
+        // and must not be adopted.
+        let mut session = FixSeatSession::new(config(&directory), 1, "AAPL");
+        let outcome = session
+            .on_seat_bound(SeatBound {
+                seat_id: 3,
+                epoch: 2,
+                generation: 2,
+                replay_from_seq: 7,
+                next_seq: 7,
+                resynced: true,
+            })
+            .expect("resync bind");
+        assert!(outcome.discarded_journal);
+        assert_eq!(session.last_applied_seq(), 6);
+        let mut event = event(7, &payload, false);
+        event.epoch = 2;
+        event.generation = 2;
+        let FixEventOutcome::Message { seat_seq, .. } = session.on_event(&event).expect("event")
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(seat_seq, 7);
         let _ = fs::remove_dir_all(&directory);
     }
 

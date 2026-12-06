@@ -45,6 +45,8 @@ pub struct GatewayMetrics {
     pending_commands: AtomicU64,
     /// Entries in the gateway's local order projection.
     cluster_orders_len: AtomicU64,
+    /// Seat journals discarded because they were ahead of the cluster's bind.
+    seat_journal_discarded_total: AtomicU64,
 }
 
 impl GatewayMetrics {
@@ -144,6 +146,12 @@ impl GatewayMetrics {
         self.cluster_orders_len.load(Ordering::Relaxed)
     }
 
+    /// Seat journals discarded because they were ahead of the cluster's bind.
+    #[must_use]
+    pub fn seat_journal_discarded_total(&self) -> u64 {
+        self.seat_journal_discarded_total.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn note_session_open(&self) {
         self.sessions.fetch_add(1, Ordering::Relaxed);
     }
@@ -172,6 +180,11 @@ impl GatewayMetrics {
 
     pub(crate) fn note_reject(&self) {
         self.rejects_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_seat_journal_discarded(&self) {
+        self.seat_journal_discarded_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn note_fix_bytes(&self, bytes: usize) {
@@ -307,6 +320,11 @@ pub fn prometheus(metrics: &GatewayMetrics) -> String {
         "deepbook_gateway_cluster_orders_len",
         metrics.cluster_orders_len(),
     );
+    push_counter(
+        &mut out,
+        "deepbook_gateway_seat_journal_discarded_total",
+        metrics.seat_journal_discarded_total(),
+    );
     out
 }
 
@@ -353,6 +371,7 @@ mod tests {
         metrics.note_write_backpressure();
         metrics.set_pending_commands(7);
         metrics.set_cluster_orders_len(9);
+        metrics.note_seat_journal_discarded();
 
         let page = prometheus(&metrics);
         assert!(page.contains("deepbook_gateway_sessions 1"), "{page}");
@@ -397,6 +416,10 @@ mod tests {
         );
         assert!(
             page.contains("deepbook_gateway_cluster_orders_len 9"),
+            "{page}"
+        );
+        assert!(
+            page.contains("deepbook_gateway_seat_journal_discarded_total 1"),
             "{page}"
         );
     }

@@ -1246,3 +1246,100 @@ journal = "{}"
     let _ = std::fs::remove_dir_all(root);
     let _ = &mut harness;
 }
+
+#[test]
+#[ignore = "starts a media driver, a cluster node, an OUCH gateway and the crossing bench"]
+fn the_ouch_crossing_bench_fills_one_for_one() {
+    // The seat journal fsyncs every 64 events; on a disk-backed /tmp that is
+    // the reading, not the server. The campaign puts the journals on tmpfs.
+    let root = PathBuf::from(format!(
+        "/dev/shm/deepbook-e2e-crossing-{}",
+        std::process::id()
+    ));
+    let token = "ef".repeat(32);
+    let seats = format!(
+        r#"
+[[seat]]
+seat_id = 1
+account_id = 11
+protocol = "fix"
+sender = "DEEPBOOK"
+target = "CLIENT"
+journal = "{}"
+
+[[seat]]
+seat_id = 2
+account_id = 12
+protocol = "ouch"
+token = "{token}"
+journal = "{}"
+"#,
+        root.join("fix-1").display(),
+        root.join("ouch-2").display()
+    );
+    let Some(mut harness) = Harness::start_inner("epoll", 26_700, Some(&seats)) else {
+        eprintln!("SKIPPED: the deepmsg or engine-container binaries are not built");
+        return;
+    };
+    let bench = Path::new(env!("CARGO_BIN_EXE_fix-gateway"))
+        .with_file_name(format!("ouch-bench{}", std::env::consts::EXE_SUFFIX));
+    if !bench.is_file() {
+        eprintln!("SKIPPED: {} is not built", bench.display());
+        return;
+    }
+    let seats_path = harness.root.join("seats.toml");
+    let output = Process::new(&bench)
+        .args([
+            "--connect",
+            &harness.ouch_addr.to_string(),
+            "--seats",
+            &seats_path.display().to_string(),
+            "--seat",
+            "2",
+            "--rate",
+            "1000",
+            "--samples",
+            "200",
+            "--warmup",
+            "20",
+            "--workload",
+            "crossing",
+            "--cl-ord-base",
+            "1",
+            "--price",
+            "10025",
+            "--qty",
+            "1",
+            "--symbol",
+            "1",
+            "--timeout-ms",
+            "60000",
+            "--json",
+        ])
+        .output()
+        .expect("run ouch-bench");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    eprintln!("{stdout}");
+    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "ouch-bench failed");
+    assert!(
+        stdout.contains("\"completed\":220"),
+        "expected 2200 completed: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"fills\":110"),
+        "expected 1100 fills: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"filled_qty\":110"),
+        "expected 1100 filled quantity: {stdout}"
+    );
+    assert!(stdout.contains("\"rejected\":0"), "rejects: {stdout}");
+    assert!(stdout.contains("\"unanswered\":0"), "unanswered: {stdout}");
+    assert!(
+        stdout.contains("\"window_sent\":200"),
+        "measured window: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(harness.root.clone());
+    let _ = &mut harness;
+}

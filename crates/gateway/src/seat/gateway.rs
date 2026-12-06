@@ -29,7 +29,7 @@ use deepbook_engine_core::{
 use deepbook_io::{BackendKind, Event, EventLoop};
 use deepbook_ouch::ids::to_client_order_id;
 use deepbook_ouch::wire::{
-    self, FrameError, Message, login_rejected, logout, ord_type as wire_ord_type,
+    self, FrameError, Message, login_rejected, logout, ord_type as wire_ord_type, rejected,
     side as wire_side, tif as wire_tif,
 };
 use deepbook_types::Side;
@@ -567,7 +567,7 @@ impl SeatGateway {
                     time_in_force: tif,
                     post_only: flags & 0x01 != 0,
                 });
-                self.send_command(id, seat_id, epoch, &command);
+                self.send_command(id, seat_id, epoch, cl_ord_id, 0, false, &command);
             }
             Message::CancelOrder {
                 cl_ord_id,
@@ -587,7 +587,15 @@ impl SeatGateway {
                     cl_ord_id: cl,
                     orig_cl_ord_id: orig,
                 });
-                self.send_command(id, seat_id, epoch, &command);
+                self.send_command(
+                    id,
+                    seat_id,
+                    epoch,
+                    cl_ord_id,
+                    orig_cl_ord_id,
+                    true,
+                    &command,
+                );
             }
             Message::ReplaceOrder {
                 cl_ord_id,
@@ -642,13 +650,50 @@ impl SeatGateway {
                     time_in_force: tif,
                     post_only: flags & 0x01 != 0,
                 });
-                self.send_command(id, seat_id, epoch, &command);
+                self.send_command(
+                    id,
+                    seat_id,
+                    epoch,
+                    cl_ord_id,
+                    orig_cl_ord_id,
+                    true,
+                    &command,
+                );
             }
             _ => {}
         }
     }
 
-    fn send_command(&mut self, id: u64, seat_id: u16, epoch: u64, command: &Command) {
+    #[allow(clippy::too_many_arguments)]
+    fn send_command(
+        &mut self,
+        id: u64,
+        seat_id: u16,
+        epoch: u64,
+        raw_cl: u64,
+        raw_orig: u64,
+        is_cancel: bool,
+        command: &Command,
+    ) {
+        if !self.cluster.has_capacity() {
+            // Back-pressure, never a silent drop: the reject goes through the
+            // log as a sequenced OrderRejected the client can see. The reason
+            // is service-level (105), so the engine passes it through.
+            self.metrics.note_ingress_full();
+            self.metrics.note_reject();
+            self.cluster.reject_malformed(
+                seat_id,
+                epoch,
+                raw_cl,
+                raw_orig,
+                is_cancel,
+                rejected::INGRESS_FULL,
+            );
+            if let Some(connection) = self.connections.get_mut(&id) {
+                connection.last_outbound = Instant::now();
+            }
+            return;
+        }
         let bytes = encode_command(command);
         self.cluster.seat_command(seat_id, epoch, &bytes);
         if let Some(connection) = self.connections.get_mut(&id) {
@@ -967,6 +1012,10 @@ impl SeatGateway {
             .max()
             .unwrap_or(0);
         self.metrics.set_outbound_bytes(max);
+        // The OUCH side had never published the cluster queue depth; only the
+        // FIX acceptor did, so the page showed 0 under load.
+        self.metrics
+            .set_pending_commands(self.cluster.pending_commands());
     }
 
     fn flush(&mut self, id: u64) {

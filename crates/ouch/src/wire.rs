@@ -105,8 +105,8 @@ pub mod canceled {
 }
 
 /// `OrderRejected.reason` values. Engine reasons `1..=17` are the
-/// `engine_core::wire` encoding; `101..=104` are service-level malformed
-/// inputs.
+/// `engine_core::wire` encoding; `101..=105` are service-level malformed
+/// inputs and the gateway's ingress back-pressure.
 pub mod rejected {
     pub const DUPLICATE_CL_ORD_ID: u8 = 1;
     pub const UNKNOWN_ORDER: u8 = 2;
@@ -129,6 +129,9 @@ pub mod rejected {
     pub const QTY_OVERFLOW_OR_ZERO: u8 = 102;
     pub const INVALID_WIRE_PRICE: u8 = 103;
     pub const INVALID_WIRE_ENUM: u8 = 104;
+    /// The gateway's cluster ingress queue was full; the command never
+    /// reached the log.
+    pub const INGRESS_FULL: u8 = 105;
 }
 
 /// A frame decode failure.

@@ -30,8 +30,8 @@ for host in $HOSTS; do
     scp -q -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$PKG" "$host:$REMOTE"
     ssh -o BatchMode=yes "$host" "test \"\$(sha256sum '$REMOTE' | cut -d' ' -f1)\" = '$SHA'"
     ssh -o BatchMode=yes "$host" "mkdir -p /root/deepbook && tar -C / -xzf '$REMOTE' && \
-        if [ -f /opt/questdb-9.2.2.tgz ]; then mkdir -p /opt && tar -C /opt -xzf /opt/questdb-9.2.2.tgz; fi && \
-        if [ -f /opt/jdk-21.tgz ]; then mkdir -p /opt && tar -C /opt -xzf /opt/jdk-21.tgz; fi"
+        if [ -f /opt/questdb-10.2.0.tgz ]; then mkdir -p /opt && tar -C /opt -xzf /opt/questdb-10.2.0.tgz; fi && \
+        if [ -f /opt/jdk-25.tgz ]; then mkdir -p /opt && tar -C /opt -xzf /opt/jdk-25.tgz; fi"
     # The tarball's manifest is under the extracted tree; verify it where it
     # landed.
     ssh -o BatchMode=yes "$host" "set -euo pipefail; \

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# QuestDB 9.2.2 on the Jumpbox. The cloud hosts have no external network, so
-# the distribution and a Java 21 runtime are uploaded with the package.
+# QuestDB 10.2.0 on the Jumpbox. The cloud hosts have no external network, so
+# the distribution and a Java 25 runtime are uploaded with the package.
 #
 #   deploy/cloud-bench/questdb.sh start|stop|status|version
 #   deploy/cloud-bench/questdb.sh schema|reset|counts
@@ -21,13 +21,13 @@ QUERIES=$CLUSTER_DEEPBOOK_DIR/deploy/questdb/queries_tca.sql
 
 qdb() { # <command...>
     cb_ssh "$JUMP" "JAVA_HOME='$JAVA_HOME_DIR' PATH='$JAVA_HOME_DIR/bin:\$PATH' \
-        '$HOME_DIR/bin/questdb.sh' $*"
+        '$HOME_DIR/questdb.sh' $*"
 }
 
 wait_up() {
     local deadline=$((SECONDS + 60))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        if cb_ssh "$JUMP" "curl -sS -o /dev/null 'http://127.0.0.1:9000/status'" 2>/dev/null; then
+        if cb_ssh "$JUMP" "curl -fsS -o /dev/null 'http://127.0.0.1:9000/'" 2>/dev/null; then
             return 0
         fi
         sleep 0.5
@@ -53,20 +53,44 @@ kill9() {
 
 status() {
     cb_ssh "$JUMP" "JAVA_HOME='$JAVA_HOME_DIR' PATH='$JAVA_HOME_DIR/bin:\$PATH' \
-        '$HOME_DIR/bin/questdb.sh' status -d '$DATA'" || true
-    cb_ssh "$JUMP" "curl -sS 'http://127.0.0.1:9000/status'" || true
+        '$HOME_DIR/questdb.sh' status -d '$DATA'" || true
+    cb_ssh "$JUMP" "curl -sS -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:9000/'" || true
 }
 
-exec_sql() { # <sql-file>
-    local file=$1
-    cb_ssh "$JUMP" "curl -sS -G 'http://127.0.0.1:9000/exec' \
-        --data-urlencode \"query=\$(cat '$file')\""
+# `/exec` takes one statement. Split a .sql file on statement-ending
+# semicolons, skip comment and blank lines, and send each statement from a
+# temporary file so no SQL ever has to survive shell quoting.
+exec_sql_file() { # <sql-file>
+    local file=$1 statement="" line response tmp remote
+    remote=/tmp/questdb-statement.sql
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ''|'--'*) continue ;;
+        esac
+        statement+="$line"$'\n'
+        case "$line" in
+            *';'*)
+                tmp=$(mktemp)
+                printf '%s' "$statement" >"$tmp"
+                cb_scp_to "$tmp" "$JUMP" "$remote"
+                rm -f "$tmp"
+                response=$(cb_ssh "$JUMP" "curl -sS -G 'http://127.0.0.1:9000/exec' \
+                    --data-urlencode 'query@$remote'")
+                printf '%s\n' "$response"
+                case "$response" in
+                    *'"error"'*) return 1 ;;
+                esac
+                statement=""
+                ;;
+        esac
+    done <"$file"
+    cb_ssh "$JUMP" "rm -f '$remote'" || true
 }
 
 reset() {
     cb_ssh "$JUMP" "for t in deepbook_fills deepbook_order_events deepbook_bbo deepbook_l2_book; do \
         curl -sS -G 'http://127.0.0.1:9000/exec' --data-urlencode \"query=DROP TABLE IF EXISTS \$t\"; echo; done"
-    exec_sql "$SCHEMA" >/dev/null
+    exec_sql_file "$SCHEMA" >/dev/null
     cb_note "QuestDB tables recreated"
 }
 
@@ -84,12 +108,12 @@ case "${1:-}" in
     status) status ;;
     version)
         cb_ssh "$JUMP" "'$JAVA' -version" 2>&1
-        cb_ssh "$JUMP" "curl -sS 'http://127.0.0.1:9000/status'"
+        cb_ssh "$JUMP" "curl -sS -G 'http://127.0.0.1:9000/exec' --data-urlencode 'query=select 1'"
         ;;
-    schema) exec_sql "$SCHEMA" ;;
+    schema) exec_sql_file "$SCHEMA" ;;
     reset) reset ;;
     counts) counts ;;
-    queries) exec_sql "$QUERIES" ;;
+    queries) exec_sql_file "$QUERIES" ;;
     kill) kill9 ;;
     *)
         echo "usage: $0 start|stop|status|version|schema|reset|counts|queries|kill" >&2

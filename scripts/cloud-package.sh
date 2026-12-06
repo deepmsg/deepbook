@@ -36,11 +36,10 @@ mkdir -p "$STAGE/root/deepbook/deepmsg/target/$PROFILE" \
          "$STAGE/root/deepbook/deepbook/target/$PROFILE"
 
 echo "== deepbook release binaries"
-cargo build --release \
-    -p deepbook-gateway --bins \
-    -p deepbook-bench --bins \
-    -p deepbook-engine-cluster --bin engine-container \
-    -p deepbook-questdb-sink --bin questdb-sink
+cargo build --release -p deepbook-gateway --bins
+cargo build --release -p deepbook-bench --bins
+cargo build --release -p deepbook-engine-cluster --bin engine-container
+cargo build --release -p deepbook-questdb-sink --bin questdb-sink
 
 for bin in fix-gateway ouch-gateway fix-bench ouch-bench fix-scenario engine-container questdb-sink; do
     cp "$ROOT/target/$PROFILE/$bin" "$STAGE/root/deepbook/deepbook/target/$PROFILE/$bin"
@@ -67,11 +66,11 @@ rm -f "$STAGE/root/deepbook/deepbook/deploy/cloud-bench/m8.env"
 
 if [ -n "$QUESTDB_TGZ" ]; then
     mkdir -p "$STAGE/opt"
-    cp "$QUESTDB_TGZ" "$STAGE/opt/questdb-9.2.2.tgz"
+    cp "$QUESTDB_TGZ" "$STAGE/opt/questdb-10.2.0.tgz"
 fi
 if [ -n "$JAVA_TGZ" ]; then
     mkdir -p "$STAGE/opt"
-    cp "$JAVA_TGZ" "$STAGE/opt/jdk-21.tgz"
+    cp "$JAVA_TGZ" "$STAGE/opt/jdk-25.tgz"
 fi
 
 echo "== manifest"

@@ -8,7 +8,7 @@
 | node1 | follower; questdb-sink; becomes leader in Suite 5 | 16 |
 | node2 | follower | 16 |
 | node3 | 4 x ouch-gateway (5..8), 4 x ouch-bench (9..12), FIX gateway (5, Suite 1) | 16 |
-| jumpbox | controller, result collection, QuestDB 9.2.2 | 16 |
+| jumpbox | controller, result collection, QuestDB 10.2.0 | 16 |
 
 ## Workloads
 

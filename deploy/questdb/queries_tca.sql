@@ -8,8 +8,9 @@
 -- 1. Per-seat 100 ms markout against the microprice.
 --
 -- The shifted time is a new designated timestamp, so the join asks the book
--- for the state 100 ms *after* the fill rather than at it. TOLERANCE 50T is
--- 50 milliseconds.
+-- for the state 100 ms *after* the fill rather than at it. TOLERANCE 200T is
+-- 200 milliseconds; the BBO is step-held, and a sparse tape can leave
+-- the last row more than 50 ms before the shifted time.
 WITH shifted_fills AS (
     SELECT
         dateadd('T', 100, ts) AS lookup_ts,
@@ -38,7 +39,7 @@ SELECT
         END
     ) AS avg_100ms_markout_per_unit
 FROM shifted_fills f
-ASOF JOIN deepbook_bbo b ON (symbol) TOLERANCE 50T
+ASOF JOIN deepbook_bbo b ON (symbol) TOLERANCE 200T
 GROUP BY f.maker_seat, f.taker_seat
 ORDER BY avg_100ms_markout_per_unit ASC;
 

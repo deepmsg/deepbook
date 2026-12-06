@@ -853,8 +853,8 @@ impl SeatGateway {
         let login = {
             let Some(session) = self
                 .connections
-                .get(&id)
-                .and_then(|connection| connection.session.as_ref())
+                .get_mut(&id)
+                .and_then(|connection| connection.session.as_mut())
             else {
                 return;
             };

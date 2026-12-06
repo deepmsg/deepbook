@@ -136,6 +136,8 @@ struct RunState {
     outbound: Vec<u8>,
     outbound_offset: usize,
     inflight: HashMap<u64, Instant>,
+    /// The continuous high-water mark of measured orders outstanding.
+    window_peak_inflight: u64,
     samples_ns: Vec<u64>,
     completed: u64,
     rejected: u64,
@@ -210,6 +212,7 @@ pub fn run(config: &BenchConfig) -> Result<Report, ClientError> {
         outbound: Vec::with_capacity(1 << 20),
         outbound_offset: 0,
         inflight: HashMap::new(),
+        window_peak_inflight: 0,
         samples_ns: Vec::with_capacity(
             usize::try_from(config.samples)
                 .unwrap_or(usize::MAX)
@@ -331,6 +334,7 @@ pub fn run(config: &BenchConfig) -> Result<Report, ClientError> {
         // fix-bench has no separate send-window clock; its measured orders are
         // the non-warmup sends over the same wall time.
         window_sent: sent.saturating_sub(config.warmup),
+        window_peak_inflight: state.window_peak_inflight,
         window_elapsed: start.elapsed(),
     })
 }
@@ -347,6 +351,9 @@ fn queue_order(index: u64, state: &mut RunState, config: &BenchConfig) {
     let queued_at = Instant::now();
     if index >= config.warmup {
         state.inflight.insert(index, queued_at);
+        state.window_peak_inflight = state
+            .window_peak_inflight
+            .max(u64::try_from(state.inflight.len()).unwrap_or(u64::MAX));
     }
     state.outbound.extend_from_slice(&message);
 }

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use deepbook_ouch::wire::{self, Message, liquidity, ord_type, side, tif};
 
+use crate::idle::Idle;
 use crate::pacer::Pacer;
 use crate::report::Report;
 use crate::seats::SeatSpec;
@@ -332,13 +333,14 @@ impl Connection {
         Ok(())
     }
 
-    fn drain(&mut self) -> Result<(), OuchError> {
+    fn drain(&mut self) -> Result<usize, OuchError> {
+        let mut decoded = 0_usize;
         let mut buffer = [0_u8; READ_BUFFER];
         loop {
             match self.stream.read(&mut buffer) {
                 Ok(0) => {
                     self.closed = true;
-                    return Ok(());
+                    return Ok(decoded);
                 }
                 Ok(count) => self.decoder.extend_from_slice(&buffer[..count]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -351,12 +353,13 @@ impl Connection {
                 Ok((message, used)) => {
                     self.decoder.drain(..used);
                     self.on_message(message)?;
+                    decoded = decoded.saturating_add(1);
                 }
                 Err(wire::FrameError::Truncated) => break,
                 Err(error) => return Err(OuchError::Wire(error.to_string())),
             }
         }
-        Ok(())
+        Ok(decoded)
     }
 
     fn on_message(&mut self, message: Message) -> Result<(), OuchError> {
@@ -554,6 +557,31 @@ impl Series {
     }
 }
 
+/// Poll every connection's socket until `deadline`, idling only when a pass
+/// read nothing. This is the Aeron benchmark rig's pacing wait: the read path
+/// keeps running inside the wait, so a report is decoded when it arrives
+/// rather than at the next send slot.
+fn poll_until(
+    deadline: Instant,
+    connections: &mut [Connection],
+    idle: Idle,
+) -> Result<(), OuchError> {
+    loop {
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        let mut progressed = false;
+        for connection in connections.iter_mut() {
+            if !connection.closed && connection.drain()? > 0 {
+                progressed = true;
+            }
+        }
+        if !progressed {
+            idle.idle();
+        }
+    }
+}
+
 /// Run one process: every connection, one pacer, one event loop.
 ///
 /// # Errors
@@ -584,6 +612,7 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
 
     let start = Instant::now();
     let deadline = start + config.timeout;
+    let idle = Idle::from_env();
     let mut pacer = Pacer::new(config.rate_per_second, total, start);
     // One interval of lateness is normal scheduling jitter. Only a client
     // that missed a whole deadline is "late" in the gate's sense.
@@ -602,7 +631,7 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
     loop {
         for connection in &mut connections {
             if !connection.closed {
-                connection.drain()?;
+                let _ = connection.drain()?;
             }
         }
         let now = Instant::now();
@@ -667,16 +696,21 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
             break;
         }
         if let Some(wait) = pacer.time_to_next(now) {
-            // Spin for the last 100 us so a 10 us interval is not rounded up
-            // to the kernel's sleep granularity; sleep for the rest.
-            let spin = Duration::from_micros(100);
-            if wait > spin {
-                std::thread::sleep(wait - spin);
-            } else {
-                std::hint::spin_loop();
-            }
+            // Poll the sockets while waiting for the next send slot, the way
+            // the Aeron benchmark rig does: the RTT sample is taken in
+            // `drain()`, so sleeping the interval (or a 50 us slice of it)
+            // leaves the reports in the socket until the next wake. The idle
+            // is a spin (or yield) with no sleep syscall, and it resets
+            // implicitly as soon as a read makes progress.
+            poll_until(now + wait, &mut connections, idle)?;
         } else if due.count == 0 {
-            std::thread::sleep(Duration::from_micros(100));
+            // After the last send the loop drains the tail; poll rather than
+            // sleeping a whole slice.
+            poll_until(
+                Instant::now() + Duration::from_micros(50),
+                &mut connections,
+                idle,
+            )?;
         }
     }
 

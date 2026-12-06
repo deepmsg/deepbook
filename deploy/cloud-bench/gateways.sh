@@ -17,7 +17,7 @@ CDIR=$(cb_client_dir)
 SEATS_REMOTE=$CLUSTER_SEATS_FILE
 BIN=$CLUSTER_DEEPBOOK_DIR/target/release
 ENDPOINTS=$(cb_ingress_endpoints)
-EGRESS="aeron:udp?endpoint=$(cb_client_ip):0"
+EGRESS="aeron:udp?endpoint=$(cb_client_data_ip):0"
 READ_CPUS=($CLUSTER_GATEWAY_CPUS)
 OUCH_PORTS=($CLUSTER_OUCH_PORTS)
 METRICS_PORTS=($CLUSTER_OUCH_METRICS_PORTS)
@@ -32,16 +32,18 @@ fix_script() { printf '%s/gateway-fix.sh' "$CDIR"; }
 install_ouch() { # <index>
     local i=$1 cpu=${READ_CPUS[$1]} port=${OUCH_PORTS[$1]} metrics=${METRICS_PORTS[$1]}
     local egress_stream=$((102 + 100 * i))
-    local tmp
+    local tmp diag_env=""
+    [ "${CLUSTER_DIAG:-}" = "1" ] && diag_env="export DEEPBOOK_DIAG=1"
     tmp=$(mktemp)
     cat >"$tmp" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+$diag_env
 exec taskset -c $cpu '$BIN/ouch-gateway' \\
     --bind '0.0.0.0:$port' \\
     --driver-dir '$CLUSTER_DRIVER_ROOT/client/aeron' \\
     --seats '$SEATS_REMOTE' \\
-    --ingress-channel 'aeron:udp?term-length=128k' \\
+    --ingress-channel 'aeron:udp?term-length=16m' \\
     --ingress-endpoints '$ENDPOINTS' \\
     --egress-channel '$EGRESS' \\
     --ingress-stream-id 101 --egress-stream-id $egress_stream \\
@@ -66,18 +68,20 @@ stop_one() { # <index>
 }
 
 install_fix() { # <cpu>
-    local cpu=$1 tmp
+    local cpu=$1 tmp diag_env=""
+    [ "${CLUSTER_DIAG:-}" = "1" ] && diag_env="export DEEPBOOK_DIAG=1"
     tmp=$(mktemp)
     cat >"$tmp" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+$diag_env
 exec taskset -c $cpu '$BIN/fix-gateway' \\
     --bind '0.0.0.0:$CLUSTER_LEGACY_FIX_PORT' \\
     --session-dir '$CDIR/sessions-fix' \\
     --cluster \\
     --seats '$SEATS_REMOTE' \\
     --driver-dir '$CLUSTER_DRIVER_ROOT/client/aeron' \\
-    --ingress-channel 'aeron:udp?term-length=128k' \\
+    --ingress-channel 'aeron:udp?term-length=16m' \\
     --ingress-endpoints '$ENDPOINTS' \\
     --egress-channel '$EGRESS' \\
     --ingress-stream-id 101 --egress-stream-id 502 \\
@@ -128,6 +132,13 @@ case "${1:-}" in
         legacy_stop
         for i in 0 1 2 3; do start_one "$i"; done
         ;;
+    start-one)
+        # The single-gateway diagnostic: one gateway, its two seats.
+        shift
+        i=${1:?start-one needs a gateway index}
+        legacy_stop
+        start_one "$i"
+        ;;
     stop)
         for i in 0 1 2 3; do stop_one "$i"; done
         fix_stop
@@ -138,7 +149,7 @@ case "${1:-}" in
     fix-stop) fix_stop ;;
     legacy-stop) legacy_stop ;;
     *)
-        echo "usage: $0 start|stop|status|fix-start [cpu]|fix-stop|legacy-stop" >&2
+        echo "usage: $0 start|start-one N|stop|status|fix-start [cpu]|fix-stop|legacy-stop" >&2
         exit 2
         ;;
 esac

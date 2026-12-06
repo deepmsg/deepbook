@@ -26,7 +26,7 @@ mkdir -p "$PRE"
 cb_note "fingerprints"
 for i in 0 1 2; do
     cb_ssh "$(cb_member_host "$i")" \
-        "hostname; uname -a; lscpu; free -g; df -h /dev/shm '$CLUSTER_RUN_ROOT'" \
+        "mkdir -p '$CLUSTER_RUN_ROOT'; hostname; uname -a; lscpu; free -g; df -h /dev/shm '$CLUSTER_RUN_ROOT'" \
         >"$PRE/node$i.txt" 2>&1 || cb_die "cannot fingerprint node$i"
 done
 cb_ssh "$(cb_client_host)" "hostname; uname -a; lscpu; free -g; df -h /dev/shm" \
@@ -80,6 +80,25 @@ done
 cb_ssh "$(cb_jump_host)" \
     "dd if=/dev/zero of='$CLUSTER_QUESTDB_DATA/.preflight-dd' bs=1M count=256 oflag=direct 2>&1; rm -f '$CLUSTER_QUESTDB_DATA/.preflight-dd'" \
     >"$PRE/dd-jumpbox.txt" 2>&1 || true
+
+if [ "${CLUSTER_MEDIA:-udp}" = "dpdk" ]; then
+    cb_note "DPDK media and the data NICs"
+    "$HERE/dpdk.sh" deploy
+    for i in 0 1 2 3; do
+        if [ "$i" = 3 ]; then host=$(cb_client_host); else host=$(cb_member_host "$i"); fi
+        cb_ssh "$host" "test -d '/sys/class/net/$CLUSTER_DPDK_IFACE'" \
+            || cb_die "$host has no data interface $CLUSTER_DPDK_IFACE (still bound?)"
+        cb_ssh "$host" "test \$(awk '/HugePages_Free/ {print \$2}' /proc/meminfo) -ge 512" \
+            || cb_die "$host has fewer than 512 free huge pages"
+    done
+    if [ "${CLUSTER_CLIENT_MEDIA:-}" = "dpdk" ]; then
+        cb_ssh "$(cb_client_host)" "test -x '$CLUSTER_CLIENT_DEEPMSG_DIR/target/release/deepmsg-driver'" \
+            || cb_die "the client is missing the DPDK media driver"
+    else
+        cb_ssh "$(cb_client_host)" "test -x '$CLUSTER_CLIENT_DEEPMSG_DIR/target/release/deepmsg-archiving-media-driver'" \
+            || cb_die "the client is missing its kernel deepmsg driver"
+    fi
+fi
 
 cb_note "binaries and the P0.5 surfaces"
 for i in 0 1 2; do

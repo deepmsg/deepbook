@@ -24,6 +24,15 @@ SUITE2_RATES=${SUITE2_RATES:-"10000 20000 40000"}
 SUITE3_RATES=${SUITE3_RATES:-"10000 20000 40000"}
 SUITE4_RATE=${SUITE4_RATE:-30000}
 
+dpdk_bind() {
+    [ "${CLUSTER_MEDIA:-udp}" = "dpdk" ] && "$HERE/dpdk.sh" bind "$@"
+    return 0
+}
+dpdk_unbind() {
+    [ "${CLUSTER_MEDIA:-udp}" = "dpdk" ] && "$HERE/dpdk.sh" unbind "$@"
+    return 0
+}
+
 ensure_run() {
     if [ -z "${RUN_DIR:-}" ]; then cb_new_run; fi
     mkdir -p "$RUN_DIR"
@@ -46,6 +55,7 @@ run_bench_case() { # <suite-dir> <rate> <workload>
 
 p1() {
     ensure_run
+    dpdk_bind
     cb_run_cluster up
     "$HERE/gateways.sh" start
     local rate
@@ -54,14 +64,17 @@ p1() {
     done
     "$HERE/gateways.sh" stop
     cb_run_cluster down
+    dpdk_unbind
 }
 
 suite1() {
     ensure_run
+    dpdk_bind
     cb_run_cluster up
     "$HERE/abba.sh" --out "$RUN_DIR/suite1-abba" --rates "$SUITE1_RATES"
     "$HERE/collect.sh" case --out "$RUN_DIR/suite1-abba"
     cb_run_cluster down
+    dpdk_unbind
 }
 
 suite2() {
@@ -76,6 +89,7 @@ suite2() {
 
 suite3() {
     ensure_run
+    dpdk_bind
     cb_run_cluster up
     "$HERE/gateways.sh" start
     local rate
@@ -84,6 +98,7 @@ suite3() {
     done
     "$HERE/gateways.sh" stop
     cb_run_cluster down
+    dpdk_unbind
 }
 
 suite4() {
@@ -92,6 +107,7 @@ suite4() {
     mkdir -p "$out"
     "$HERE/questdb.sh" start
     "$HERE/questdb.sh" reset
+    dpdk_bind
     cb_run_cluster up
     "$HERE/gateways.sh" start
 
@@ -116,6 +132,7 @@ suite4() {
     "$HERE/sink.sh" stop || true
     "$HERE/gateways.sh" stop
     cb_run_cluster down
+    dpdk_unbind
 }
 
 suite5() {
@@ -124,6 +141,7 @@ suite5() {
     # short image-liveness window the four-host rig measured at <6 s.
     export CLUSTER_APPOINTED_LEADER=
     export CLUSTER_IMAGE_LIVENESS=2s
+    dpdk_bind
     cb_run_cluster up
     "$HERE/gateways.sh" start
     "$HERE/sink.sh" start
@@ -141,6 +159,7 @@ suite5() {
     "$HERE/questdb.sh" counts >"$dir/questdb-counts.json" 2>&1 || true
     "$HERE/gateways.sh" stop
     cb_run_cluster down
+    dpdk_unbind
 }
 
 all() {

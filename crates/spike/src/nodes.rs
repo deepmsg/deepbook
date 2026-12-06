@@ -634,23 +634,23 @@ fn module_args(
         d(
             "aeron.cluster.ingress.channel",
             format!(
-                "aeron:udp?term-length=128k|endpoint=localhost:{}",
+                "aeron:udp?term-length=16m|endpoint=localhost:{}",
                 ports.ingress_of(member_id)
             ),
         ),
         d(
             "aeron.cluster.consensus.channel",
             format!(
-                "aeron:udp?term-length=128k|endpoint=localhost:{}",
+                "aeron:udp?term-length=16m|endpoint=localhost:{}",
                 ports.consensus_of(member_id)
             ),
         ),
         // No endpoint: the module puts `control-mode=manual` on the log
         // publication itself (`ConsensusModule.java:2145`).
-        d("aeron.cluster.log.channel", "aeron:udp?term-length=512k"),
+        d("aeron.cluster.log.channel", "aeron:udp?term-length=64m"),
         // No endpoint: the egress channel is a template. The leader publishes
         // each session's events to the response channel the client named.
-        d("aeron.cluster.egress.channel", "aeron:udp?term-length=128k"),
+        d("aeron.cluster.egress.channel", "aeron:udp?term-length=16m"),
         d(
             "aeron.cluster.control.channel",
             "aeron:ipc?term-length=128k",

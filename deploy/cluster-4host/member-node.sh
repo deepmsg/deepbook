@@ -108,11 +108,21 @@ _driver_args() {
         "-Daeron.archive.local.control.stream.id=10" \
         "-Daeron.archive.file.sync.level=${archive_sync:-0}" \
         "-Daeron.archive.catalog.file.sync.level=${archive_sync:-0}" \
+        "-Daeron.archive.threading.mode=${archive_threading:-DEDICATED}" \
+        "-Daeron.archive.control.term.buffer.sparse=true" \
+        "-Daeron.archive.file.io.max.length=1m" \
+        "-Daeron.archive.idle.strategy=spin" \
+        "-Daeron.archive.recorder.idle.strategy=noop" \
+        "-Daeron.archive.replayer.idle.strategy=noop" \
+        "-Daeron.archive.conductor.cycle.threshold=1ms" \
+        "-Daeron.archive.recorder.cycle.threshold=1ms" \
+        "-Daeron.archive.replayer.cycle.threshold=1ms" \
         "-Daeron.threading.mode=$threading_mode" \
+        "-Daeron.mtu.length=1408" \
+        "-Daeron.ipc.mtu.length=1408" \
         "-Daeron.conductor.idle.strategy=spin" \
         "-Daeron.sender.idle.strategy=spin" \
         "-Daeron.receiver.idle.strategy=spin"
-
     if [ "$threading_mode" = DEDICATED ]; then
         printf '%s\n' \
             "-Daeron.conductor.cpu.affinity=$driver_conductor_cpu" \
@@ -128,6 +138,29 @@ _driver_args() {
     if [ -n "${image_liveness:-}" ]; then
         printf '%s\n' "-Daeron.image.liveness.timeout=$image_liveness"
     fi
+
+    # The cluster's DPDK media. The driver owns the data port; the client
+    # (gateway, bench) stays on the kernel. The member's own address is not a
+    # neighbour of itself, so it is dropped from the static list.
+    if [ "${media:-udp}" = "dpdk" ]; then
+        [ -n "${dpdk_pci:-}" ] || {
+            echo "member-node.sh: media=dpdk but dpdk_pci is empty" >&2
+            return 1
+        }
+        printf '%s\n' "-Ddeepmsg.dpdk.enabled=true"
+        printf '%s\n' "-Ddeepmsg.dpdk.port=${dpdk_pci}"
+        printf '%s\n' "-Ddeepmsg.dpdk.eal.args=${dpdk_eal_args:--a ${dpdk_pci} --iova-mode=pa}"
+        printf '%s\n' "-Ddeepmsg.dpdk.ipv4.address=${host}/${dpdk_prefix:-24}"
+        printf '%s\n' "-Ddeepmsg.dpdk.ephemeral.ports=${dpdk_ephemeral_ports:-24600-24700}"
+        printf '%s\n' "-Ddeepmsg.dpdk.mempool.size=${dpdk_mempool_size:-65535}"
+        if [ -n "${dpdk_static_neighbours:-}" ]; then
+            local peers
+            peers=$(printf '%s' "$dpdk_static_neighbours" | tr ',' '\n' | grep -v "^${host}=" | paste -sd, -)
+            if [ -n "$peers" ]; then
+                printf '%s\n' "-Ddeepmsg.dpdk.static.neighbours=${peers}"
+            fi
+        fi
+    fi
 }
 
 # What the consensus module and the container both read. `crates/spike`'s
@@ -141,8 +174,8 @@ _cluster_args() {
         "-Daeron.cluster.members=$members" \
         "-Daeron.cluster.ingress.channel=$ingress_channel" \
         "-Daeron.cluster.consensus.channel=$consensus_channel" \
-        "-Daeron.cluster.log.channel=aeron:udp?term-length=512k" \
-        "-Daeron.cluster.egress.channel=aeron:udp?term-length=128k" \
+        "-Daeron.cluster.log.channel=aeron:udp?term-length=64m|mtu=1408" \
+        "-Daeron.cluster.egress.channel=aeron:udp?term-length=16m" \
         "-Daeron.cluster.control.channel=aeron:ipc?term-length=128k" \
         "-Daeron.cluster.replication.channel=aeron:udp?endpoint=$host:0" \
         "-Daeron.cluster.leader.heartbeat.timeout=${heartbeat_timeout:-2s}" \
@@ -176,11 +209,14 @@ _engine_args() {
 _check_cpus() {
     local n c
     n=$(nproc)
-    for c in "$driver_conductor_cpu" "$driver_sender_cpu" "$driver_receiver_cpu" "$cm_cpu" "$container_cpu"; do
-        if [ "$c" -ge "$n" ]; then
-            echo "member-node.sh: core $c does not exist on this machine (nproc=$n)" >&2
-            return 1
-        fi
+    local c x
+    for c in "$driver_conductor_cpu" "$driver_sender_cpu" "$driver_receiver_cpu" "$cm_cpu" "$container_cpu" ${driver_cpus:+"$driver_cpus"} ${archive_cpu:+"$archive_cpu"}; do
+        for x in ${c//,/ }; do
+            if [ "$x" -ge "$n" ]; then
+                echo "member-node.sh: core $x does not exist on this machine (nproc=$n)" >&2
+                return 1
+            fi
+        done
     done
 }
 
@@ -202,6 +238,9 @@ _start() {
     # directory is outside the run root (see hosts.env) and the collector reads
     # it as another user. An empty `log_dir` keeps the facade off, which is
     # what a cell measuring the log's own cost wants.
+    if [ "${media:-udp}" = "dpdk" ]; then
+        export AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=dpdk
+    fi
     if [ -n "${log_dir:-}" ]; then
         mkdir -p "$log_dir"
         chmod 0755 "$log_dir"
@@ -215,10 +254,25 @@ _start() {
 
     args=("$driver")
     while IFS= read -r line; do args+=("$line"); done < <(_driver_args)
-    "${args[@]}" >"$dir/driver.log" 2>&1 &
+    if [ -n "${driver_cpus:-}" ]; then
+        taskset -c "$driver_cpus" "${args[@]}" >"$dir/driver.log" 2>&1 &
+    else
+        "${args[@]}" >"$dir/driver.log" 2>&1 &
+    fi
     PIDS+=("$!"); echo "$!" >>"$CELL_PIDS_FILE"
     _await_file "$driver_dir/cnc.dat" "the driver's CnC file" || { tail -20 "$dir/driver.log" >&2 || true; return 1; }
-    _await_line "$dir/driver.log" "archive running" "the archive in the driver" 200 || { tail -20 "$dir/driver.log" >&2 || true; return 1; }
+    if [ -n "${archive:-}" ]; then
+        # The DPDK media driver and the archive are separate processes: the
+        # media driver is the only one that opens the port, and the archive
+        # attaches to its CnC. The archive gets its own core.
+        args=()
+        while IFS= read -r line; do args+=("$line"); done < <(_driver_args)
+        taskset -c "${archive_cpu:-4,5,6}" "$archive" "${args[@]}" >"$dir/archive.log" 2>&1 &
+        PIDS+=("$!"); echo "$!" >>"$CELL_PIDS_FILE"
+        _await_line "$dir/archive.log" "archive running" "the archive" 200 || { tail -20 "$dir/archive.log" >&2 || true; return 1; }
+    else
+        _await_line "$dir/driver.log" "archive running" "the archive in the driver" 200 || { tail -20 "$dir/driver.log" >&2 || true; return 1; }
+    fi
 
     args=()
     while IFS= read -r line; do args+=("$line"); done < <(_cluster_args)
@@ -235,6 +289,7 @@ _start() {
 
     while IFS= read -r line; do args+=("$line"); done < <(_cluster_args)
     while IFS= read -r line; do args+=("$line"); done < <(_engine_args)
+    if [ "${diag:-}" = "1" ]; then export DEEPBOOK_DIAG=1; fi
     taskset -c "$container_cpu" "$container" "${args[@]}" >"$dir/container.log" 2>&1 &
     PIDS+=("$!"); echo "$!" >>"$CELL_PIDS_FILE"
     _await_line "$dir/container.log" "STARTED service=deepbook-engine" "the engine container" 300 || {

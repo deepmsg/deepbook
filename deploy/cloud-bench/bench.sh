@@ -22,6 +22,7 @@ PRICE=10025
 QTY=1
 SYMBOL=1
 TIMEOUT_MS=180000
+GATEWAY=
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=$2; shift 2 ;;
@@ -33,6 +34,7 @@ while [ $# -gt 0 ]; do
         --qty) QTY=$2; shift 2 ;;
         --symbol) SYMBOL=$2; shift 2 ;;
         --timeout-ms) TIMEOUT_MS=$2; shift 2 ;;
+        --gateway) GATEWAY=$2; shift 2 ;;
         *) cb_die "bench: unknown option $1" ;;
     esac
 done
@@ -44,12 +46,22 @@ CDIR=$(cb_client_dir)
 BIN=$CLUSTER_DEEPBOOK_DIR/target/release/ouch-bench
 CPUS=($CLUSTER_BENCH_CPUS)
 PORTS=($CLUSTER_OUCH_PORTS)
-PER_RATE=$((RATE / 4))
-PER_SAMPLES=$((SAMPLES / 4))
-PER_WARMUP=$((WARMUP / 4))
-[ $((PER_RATE * 4)) -eq "$RATE" ] || cb_die "bench: --rate $RATE is not divisible by 4"
-[ $((PER_SAMPLES * 4)) -eq "$SAMPLES" ] || cb_die "bench: --samples $SAMPLES is not divisible by 4"
-[ $((PER_WARMUP * 4)) -eq "$WARMUP" ] || cb_die "bench: --warmup $WARMUP is not divisible by 4"
+if [ -n "$GATEWAY" ]; then
+    # The single-gateway diagnostic: one worker, its two seats, the whole
+    # offered rate on that gateway (each connection gets half).
+    WORKERS=("$GATEWAY")
+    PER_RATE=$RATE
+    PER_SAMPLES=$SAMPLES
+    PER_WARMUP=$WARMUP
+else
+    WORKERS=(0 1 2 3)
+    PER_RATE=$((RATE / 4))
+    PER_SAMPLES=$((SAMPLES / 4))
+    PER_WARMUP=$((WARMUP / 4))
+    [ $((PER_RATE * 4)) -eq "$RATE" ] || cb_die "bench: --rate $RATE is not divisible by 4"
+    [ $((PER_SAMPLES * 4)) -eq "$SAMPLES" ] || cb_die "bench: --samples $SAMPLES is not divisible by 4"
+    [ $((PER_WARMUP * 4)) -eq "$WARMUP" ] || cb_die "bench: --warmup $WARMUP is not divisible by 4"
+fi
 
 {
     echo "kind=ouch"
@@ -59,6 +71,7 @@ PER_WARMUP=$((WARMUP / 4))
     echo "warmup_total=$WARMUP"
     echo "per_process_rate=$PER_RATE"
     echo "per_process_samples=$PER_SAMPLES"
+    echo "gateway=${GATEWAY:-all}"
     echo "price=$PRICE qty=$QTY symbol=$SYMBOL"
     echo "ports=${PORTS[*]}"
     echo "cpus=${CPUS[*]}"
@@ -88,15 +101,23 @@ EOF
 }
 
 cb_note "ouch-bench total $RATE/s x $SAMPLES samples ($WORKLOAD) into $OUT"
-for w in 0 1 2 3; do install_worker "$w"; done
+for w in "${WORKERS[@]}"; do install_worker "$w"; done
 
 # Wait for every worker, with the timeout plus a generous 60 s drain.
 deadline=$((SECONDS + TIMEOUT_MS / 1000 + 60))
-for w in 0 1 2 3; do
+for w in "${WORKERS[@]}"; do
     json=$CDIR/bench-w$w.json
     while [ "$SECONDS" -lt "$deadline" ]; do
         if cb_ssh "$CLIENT" "test -s '$json'" 2>/dev/null; then break; fi
         if ! cb_ssh "$CLIENT" "test -s '$CDIR/bench-w$w.pid' && kill -0 \$(cat '$CDIR/bench-w$w.pid')" 2>/dev/null; then
+            # The worker writes its JSON and then exits; the emptiness and the
+            # liveness check are not atomic, so a worker that finished between
+            # them must not be reported as a failure. Give the file two
+            # seconds to appear before believing the process died first.
+            for _ in $(seq 1 10); do
+                if cb_ssh "$CLIENT" "test -s '$json'" 2>/dev/null; then break 2; fi
+                sleep 0.2
+            done
             cb_ssh "$CLIENT" "tail -20 '$CDIR/bench-w$w.log'" >&2 || true
             cb_die "bench worker $w exited without writing $json"
         fi

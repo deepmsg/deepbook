@@ -50,6 +50,14 @@ cb_member_ip() { cb_ip "$(cb_member_host "$1")"; }
 cb_client_ip() { cb_ip "$(cb_client_host)"; }
 cb_jump_ip() { cb_ip "$(cb_jump_host)"; }
 
+# The data plane's addresses. On the c9i nodes the control and data NICs are
+# different; on a single-VPC rig the data value falls back to the control one.
+cb_member_data_ip() {
+    local v="CLUSTER_NODE${1}_DATA_IP"
+    printf '%s' "${!v:-$(cb_member_ip "$1")}"
+}
+cb_client_data_ip() { printf '%s' "${CLUSTER_CLIENT_DATA_IP:-$(cb_client_ip)}"; }
+
 # --- paths -----------------------------------------------------------------
 
 cb_member_dir() { printf '%s/member%s' "$CLUSTER_RUN_ROOT" "$1"; }
@@ -66,7 +74,7 @@ cb_ingress_endpoints() {
     # members run-cluster.sh starts. The endpoint list follows this count.
     local i out= members=${CLUSTER_MEMBERS:-3}
     for ((i = 0; i < members; i++)); do
-        out+="${i}=$(cb_member_ip "$i"):$((BASE + i)),"
+        out+="${i}=$(cb_member_data_ip "$i"):$((BASE + i)),"
     done
     printf '%s' "${out%,}"
 }

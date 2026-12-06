@@ -1,0 +1,88 @@
+# The campaign's seat registry: 8 DeepOUCH seats (4 gateways x 2) and 2 FIX
+# seats for the Suite 1 protocol comparison. Every process that loads it must
+# see the same file: engine-container (optional), all gateways, and the sink.
+#
+# The tokens below are test-only. Never reuse a production token here.
+#
+# Seat to gateway assignment:
+#   gateway :9881 -> seats 1,2
+#   gateway :9882 -> seats 3,4
+#   gateway :9883 -> seats 5,6
+#   gateway :9884 -> seats 7,8
+#
+# Journal directories are on node3's /dev/shm; the engine and the sink ignore
+# them, but all gateways on node3 must use unique paths.
+
+[[seat]]
+seat_id = 1
+account_id = 101
+protocol = "ouch"
+token = "0101010101010101010101010101010101010101010101010101010101010101"
+journal = "/dev/shm/deepbook/seat_1"
+
+[[seat]]
+seat_id = 2
+account_id = 102
+protocol = "ouch"
+token = "0202020202020202020202020202020202020202020202020202020202020202"
+journal = "/dev/shm/deepbook/seat_2"
+
+[[seat]]
+seat_id = 3
+account_id = 103
+protocol = "ouch"
+token = "0303030303030303030303030303030303030303030303030303030303030303"
+journal = "/dev/shm/deepbook/seat_3"
+
+[[seat]]
+seat_id = 4
+account_id = 104
+protocol = "ouch"
+token = "0404040404040404040404040404040404040404040404040404040404040404"
+journal = "/dev/shm/deepbook/seat_4"
+
+[[seat]]
+seat_id = 5
+account_id = 105
+protocol = "ouch"
+token = "0505050505050505050505050505050505050505050505050505050505050505"
+journal = "/dev/shm/deepbook/seat_5"
+
+[[seat]]
+seat_id = 6
+account_id = 106
+protocol = "ouch"
+token = "0606060606060606060606060606060606060606060606060606060606060606"
+journal = "/dev/shm/deepbook/seat_6"
+
+[[seat]]
+seat_id = 7
+account_id = 107
+protocol = "ouch"
+token = "0707070707070707070707070707070707070707070707070707070707070707"
+journal = "/dev/shm/deepbook/seat_7"
+
+[[seat]]
+seat_id = 8
+account_id = 108
+protocol = "ouch"
+token = "0808080808080808080808080808080808080808080808080808080808080808"
+journal = "/dev/shm/deepbook/seat_8"
+
+# Suite 1's FIX arm. fix-bench uses seat 9 by default; keep seat 10 for the
+# FIX/FIX noise-floor arm or a failover continuation.
+[[seat]]
+seat_id = 9
+account_id = 201
+protocol = "fix"
+sender = "CLIENT9"
+target = "DEEPBOOK"
+journal = "/dev/shm/deepbook/seat_9"
+
+[[seat]]
+seat_id = 10
+account_id = 202
+protocol = "fix"
+sender = "CLIENT10"
+target = "DEEPBOOK"
+journal = "/dev/shm/deepbook/seat_10"

@@ -216,6 +216,7 @@ impl OuchReport {
 struct Inflight {
     queued_at: Instant,
     measured: bool,
+    ordinal: u64,
 }
 
 struct Connection {
@@ -237,6 +238,7 @@ struct Connection {
     measured_first: Option<Instant>,
     measured_last: Option<Instant>,
     last_report: Option<Instant>,
+    last_completed: Option<u64>,
     last_heartbeat: Instant,
     closed: bool,
 }
@@ -292,6 +294,7 @@ impl Connection {
             measured_first: None,
             measured_last: None,
             last_report: None,
+            last_completed: None,
             last_heartbeat: Instant::now(),
             closed: false,
         })
@@ -318,6 +321,7 @@ impl Connection {
             Inflight {
                 queued_at: now,
                 measured,
+                ordinal,
             },
         );
         if measured {
@@ -396,6 +400,10 @@ impl Connection {
         self.last_report = Some(now);
         if let Some(inflight) = self.inflight.remove(&cl_ord_id) {
             self.completed = self.completed.saturating_add(1);
+            self.last_completed = Some(
+                self.last_completed
+                    .map_or(inflight.ordinal, |last| last.max(inflight.ordinal)),
+            );
             if inflight.measured {
                 self.samples.push(
                     u64::try_from(now.saturating_duration_since(inflight.queued_at).as_nanos())
@@ -704,6 +712,29 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
         .iter()
         .map(|connection| u64::try_from(connection.inflight.len()).unwrap_or(u64::MAX))
         .sum();
+    if unanswered > 0 {
+        let mut missing: Vec<u64> = Vec::new();
+        let mut last_completed = None;
+        for connection in &connections {
+            for cl_ord_id in connection.inflight.keys() {
+                if let Some(ordinal) = cl_ord_id
+                    .checked_sub(connection.cl_ord_base)
+                    .and_then(|value| value.checked_sub(1))
+                {
+                    missing.push(ordinal);
+                }
+            }
+            last_completed = last_completed.max(connection.last_completed);
+        }
+        missing.sort_unstable();
+        eprintln!(
+            "ouch-bench: unanswered {} (last completed ordinal {:?}); missing ordinals {:?}{}",
+            missing.len(),
+            last_completed,
+            &missing[..missing.len().min(20)],
+            if missing.len() > 20 { " ..." } else { "" }
+        );
+    }
     let aggregate = Report {
         sent,
         completed,

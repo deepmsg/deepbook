@@ -145,6 +145,7 @@ pub struct EngineService {
     sessions: Vec<SessionId>,
     /// Whether a day-expiry timer is armed.
     expiry_scheduled: bool,
+    egress_retry_scheduled: bool,
     /// The event buffer one command fills.
     ///
     /// Reused across commands (`mem::take` around the call, because the engine
@@ -183,6 +184,15 @@ const RESYNC_EVENT_SEQ: u32 = 0x8000_0000;
 /// Timer correlation ids.
 const EXPIRY_TIMER: i64 = 1;
 const EXPIRY_RETRY_TIMER: i64 = 2;
+/// A one-shot retry for an egress ring that was full when the last command
+/// was applied. Without it the tail of a seat's outbox waits for a command
+/// that may never come.
+const EGRESS_RETRY_TIMER: i64 = 3;
+/// How soon to retry a back-pressured egress offer: the smallest step the
+/// cluster's clock can express. The callback timestamp's unit is the
+/// leadership term's (ns, µs or ms); one unit is a future deadline in all of
+/// them, and the retry stops as soon as the ring drains.
+const EGRESS_RETRY_STEP: i64 = 1;
 /// Nanoseconds in a day; the expiry deadline is the next UTC midnight.
 const DAY_NANOS: i64 = 86_400_000_000_000;
 /// How long to wait before retrying an expiry command the ingress refused.
@@ -207,6 +217,7 @@ impl EngineService {
             seat_registry: None,
             sessions: Vec::new(),
             expiry_scheduled: false,
+            egress_retry_scheduled: false,
             scratch_events: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
@@ -268,6 +279,7 @@ impl EngineService {
             seat_registry: None,
             sessions: Vec::new(),
             expiry_scheduled: false,
+            egress_retry_scheduled: false,
             scratch_events: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
@@ -296,6 +308,7 @@ impl EngineService {
             seat_registry: None,
             sessions: Vec::new(),
             expiry_scheduled: false,
+            egress_retry_scheduled: false,
             scratch_events: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
@@ -335,6 +348,7 @@ impl EngineService {
             seat_registry: None,
             sessions: Vec::new(),
             expiry_scheduled: false,
+            egress_retry_scheduled: false,
             scratch_events: Vec::new(),
             replaying: true,
             metrics: Arc::new(EngineMetrics::default()),
@@ -390,6 +404,7 @@ impl EngineService {
             seat_registry: None,
             sessions: Vec::new(),
             expiry_scheduled: false,
+            egress_retry_scheduled: false,
             scratch_events: Vec::new(),
             replaying: true,
             metrics: Arc::new(EngineMetrics::default()),
@@ -1121,14 +1136,14 @@ impl EngineService {
     /// Offer every queued event that the egress publication accepts now.
     ///
     /// Back pressure leaves the event for the next callback; the queue is
-    /// discarded only when `on_session_close` says the session is gone. This
-    /// runs after every command (and on the day timer once it is scheduled),
-    /// which is enough: a gateway that is not reading is also not sending
-    /// commands.
-    fn flush_legacy(&mut self, cluster: &mut Cluster<'_>) {
+    /// discarded only when `on_session_close` says the session is gone. A
+    /// back-pressured flush arms [`EGRESS_RETRY_TIMER`]; a gateway that stops
+    /// sending commands at the end of a burst must still receive its tail.
+    fn flush_legacy(&mut self, cluster: &mut Cluster<'_>) -> bool {
         if self.pending_egress.is_empty() {
-            return;
+            return true;
         }
+        let mut flushed = true;
         let sessions: Vec<SessionId> = self.pending_egress.keys().copied().collect();
         for session in sessions {
             let Some(queue) = self.pending_egress.get_mut(&session) else {
@@ -1143,11 +1158,15 @@ impl EngineService {
                     // moment (a leader change): keep the event and retry. The
                     // queue is removed explicitly on `on_session_close`; this
                     // path must never drop a report.
-                    OfferOutcome::BackPressured => break,
+                    OfferOutcome::BackPressured => {
+                        flushed = false;
+                        break;
+                    }
                 }
             }
         }
         self.pending_egress.retain(|_, queue| !queue.is_empty());
+        flushed
     }
 
     /// Offer every queued control frame, stopping at the first back-pressure.
@@ -1167,8 +1186,9 @@ impl EngineService {
     }
 
     /// Offer each bound seat's retained events from its `send_cursor`.
-    fn flush_seats(&mut self, cluster: &mut Cluster<'_>) {
+    fn flush_seats(&mut self, cluster: &mut Cluster<'_>) -> bool {
         let seat_ids: Vec<u16> = self.seats.keys().copied().collect();
+        let mut flushed = true;
         for seat_id in seat_ids {
             let Some(session) = self.seat_sessions.get(&seat_id).copied() else {
                 continue;
@@ -1208,19 +1228,40 @@ impl EngineService {
                             seat.advance_send_cursor(next);
                         }
                     }
-                    OfferOutcome::BackPressured => break,
+                    OfferOutcome::BackPressured => {
+                        flushed = false;
+                        break;
+                    }
                 }
             }
         }
+        flushed
     }
 
     /// Offer control frames, then the legacy queue, then the seat outboxes.
-    fn flush_egress(&mut self, cluster: &mut Cluster<'_>) {
+    fn flush_egress(&mut self, cluster: &mut Cluster<'_>) -> bool {
         if !self.flush_control(cluster) {
+            return false;
+        }
+        let legacy = self.flush_legacy(cluster);
+        let seats = self.flush_seats(cluster);
+        legacy && seats
+    }
+
+    /// Ask the cluster for one short retry when an egress ring was full.
+    fn schedule_egress_retry(&mut self, cluster: &mut Cluster<'_>, timestamp: i64) {
+        if self.egress_retry_scheduled {
             return;
         }
-        self.flush_legacy(cluster);
-        self.flush_seats(cluster);
+        if matches!(
+            cluster.schedule_timer(
+                EGRESS_RETRY_TIMER,
+                timestamp.saturating_add(EGRESS_RETRY_STEP)
+            ),
+            Ok(true)
+        ) {
+            self.egress_retry_scheduled = true;
+        }
     }
 
     /// Offer the end-of-day command as a service message.
@@ -1399,7 +1440,9 @@ impl ClusteredService for EngineService {
                     Err(error) => eprintln!("engine: service envelope: {error}"),
                 }
             }
-            self.flush_egress(cluster);
+            if !self.flush_egress(cluster) {
+                self.schedule_egress_retry(cluster, timestamp);
+            }
             return Ok(());
         }
 
@@ -1429,7 +1472,9 @@ impl ClusteredService for EngineService {
         }
         events.clear();
         self.scratch_events = events;
-        self.flush_egress(cluster);
+        if !self.flush_egress(cluster) {
+            self.schedule_egress_retry(cluster, timestamp);
+        }
         Ok(())
     }
 
@@ -1449,9 +1494,12 @@ impl ClusteredService for EngineService {
                 self.request_expiry(cluster, timestamp);
             }
             EXPIRY_RETRY_TIMER => self.request_expiry(cluster, timestamp),
+            EGRESS_RETRY_TIMER => self.egress_retry_scheduled = false,
             _ => {}
         }
-        self.flush_egress(cluster);
+        if !self.flush_egress(cluster) {
+            self.schedule_egress_retry(cluster, timestamp);
+        }
         Ok(())
     }
 
@@ -1528,6 +1576,7 @@ impl ClusteredService for EngineService {
             // ours; arm a new one on the next command (the callback has no
             // cluster handle, so it cannot schedule here).
             self.expiry_scheduled = false;
+            self.egress_retry_scheduled = false;
             // `send_cursor` is the previous leader's process-local progress;
             // re-offer every unacknowledged entry. Gateways deduplicate by
             // `seat_seq`, so this can duplicate a delivery but never loses one.

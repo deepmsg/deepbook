@@ -432,3 +432,157 @@ fn generate_and_replay_a_synthetic_log() {
         std::mem::forget(driver);
     }
 }
+
+/// A handler that only counts session messages, for the live-replay test.
+struct CountingHandler {
+    messages: u64,
+}
+
+impl deepmsg_cluster_service::log_adapter::LogHandler for CountingHandler {
+    fn on_log_event(
+        &mut self,
+        event: deepmsg_cluster_service::log_adapter::LogEvent<'_>,
+    ) -> Result<(), deepmsg_cluster_service::ContainerError> {
+        if let deepmsg_cluster_service::log_adapter::LogMessage::SessionMessage { .. } =
+            event.message
+        {
+            self.messages = self.messages.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+/// Offer one frame, polling the reader so the publication can rotate.
+fn offer_frame(
+    client: &mut Client,
+    publication: i64,
+    reader: i64,
+    frame: &[u8],
+    deadline: Instant,
+) {
+    loop {
+        match client.offer_exclusive(publication, frame) {
+            Some(Appended::Ok { .. }) => return,
+            Some(Appended::EndOfLog | Appended::BackPressured | Appended::NotConnected) => {}
+            other => panic!("the publication refused a frame: {other:?}"),
+        }
+        client.poll();
+        drain(client, reader);
+        assert!(Instant::now() < deadline, "the frame was never accepted");
+    }
+}
+
+/// The live half: a replay opened while the recording is still growing must
+/// see the frames offered after it opened.
+#[test]
+#[ignore = "starts a media driver and follows an active recording"]
+fn live_replay_follows_an_active_recording() {
+    use deepbook_questdb_sink::archive::LiveReplay;
+
+    let root = std::env::temp_dir().join(format!("m8-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("run dir");
+    let driver = start_driver(&root, 26_680);
+
+    let mut client = Client::connect(&driver.dir).expect("the client connects");
+    let mut context = ArchiveContext::new();
+    context.aeron_dir = driver.dir.display().to_string();
+    context.control_request_channel = Some("aeron:ipc?term-length=64k".to_owned());
+    context.control_request_stream_id = 10;
+    context.control_response_channel = Some("aeron:ipc?control-mode=response".to_owned());
+    context.control_response_stream_id = 20;
+    let mut archive = Archive::connect(
+        &context,
+        &mut client,
+        &mut NoCredentials,
+        Handlers::default(),
+    )
+    .expect("the archive connects");
+
+    let channel = "aeron:udp?endpoint=localhost:26671";
+    let stream_id = 9_002;
+    let publication = client
+        .add_exclusive_publication(channel, stream_id, Duration::from_secs(10))
+        .expect("the publication");
+    let reader = client
+        .add_subscription(channel, stream_id, Duration::from_secs(10))
+        .expect("the reader");
+    let session = client
+        .exclusive_publication(publication)
+        .map(|publication| publication.session_id())
+        .expect("the publication has a session");
+    let recorded_channel =
+        deepmsg_archive::client::archive::channel_with_session_id(channel, session)
+            .expect("a channel");
+    let subscription_id = archive
+        .start_recording(&mut client, &recorded_channel, stream_id, true, false)
+        .expect("the recording starts");
+
+    let mut setup = vec![
+        session_open_frame(SESSION_ID, BASE_TS - 1),
+        bind_frame(BUYER_SEAT, BUYER_ACCOUNT, BASE_TS - 1),
+        bind_frame(SELLER_SEAT, SELLER_ACCOUNT, BASE_TS - 1),
+    ];
+    let resting = new_order(BUYER_ACCOUNT, cl_ord_id('B', 0), Side::Buy, RESTING_QTY);
+    setup.push(command_frame(BUYER_SEAT, &resting, BASE_TS));
+    let mut first = Vec::new();
+    let mut rest = Vec::new();
+    for index in 0..100_u64 {
+        let sell = new_order(SELLER_ACCOUNT, cl_ord_id('S', index), Side::Sell, 1);
+        let frame = command_frame(SELLER_SEAT, &sell, BASE_TS + (index as i64 + 1) * STEP_NS);
+        if index < 50 {
+            first.push(frame);
+        } else {
+            rest.push(frame);
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(300);
+    for frame in setup.iter().chain(first.iter()) {
+        offer_frame(&mut client, publication, reader, frame, deadline);
+    }
+    // The active descriptor names the recording and its current stop.
+    let mut found = None;
+    let mut consumer = |descriptor: &deepmsg_archive::client::RecordingDescriptor| {
+        found = Some((descriptor.recording_id, descriptor.stop_position));
+    };
+    archive
+        .list_recordings(&mut client, -1, 16, &mut consumer)
+        .expect("list recordings");
+    let (recording_id, _) = found.expect("the active recording is listed");
+
+    let archive_config = sink_config(&root, 0, None).archive;
+    let mut live = LiveReplay::open(&archive_config, recording_id, 0, None).expect("live replay");
+    let mut handler = CountingHandler { messages: 0 };
+    let poll = live.poll(i64::MAX, &mut handler).expect("first poll");
+    assert!(
+        poll.position >= 0 && poll.read > 0,
+        "the first poll saw no frames: {:?}",
+        poll
+    );
+    let before = handler.messages;
+
+    for frame in &rest {
+        offer_frame(&mut client, publication, reader, frame, deadline);
+    }
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut after = before;
+    while Instant::now() < until {
+        let poll = live.poll(i64::MAX, &mut handler).expect("follow poll");
+        after = handler.messages;
+        if after > before {
+            assert!(poll.position > 0);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        after > before,
+        "the live replay did not see the frames offered after it opened (before {before}, after {after})"
+    );
+    live.close();
+    archive
+        .stop_recording_subscription(&mut client, subscription_id)
+        .expect("the recording stops");
+    let _ = std::fs::remove_dir_all(root);
+}

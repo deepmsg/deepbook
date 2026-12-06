@@ -1,7 +1,7 @@
 # cloud-bench
 
 The five-host M8/capacity campaign: three cluster members, one gateway/load
-host, and one Jumpbox that runs QuestDB 9.2.2 and the controller.
+host, and one Jumpbox that runs QuestDB 10.2.0 and the controller.
 
 ```
 node0  c9i.8xlarge 16/16, SMT off   leader, archive, engine
@@ -25,7 +25,7 @@ multi-connection OUCH load, the M8 sink, QuestDB, and the collection.
 2. Copy the example environment on the Jumpbox:
    `cp deploy/cloud-bench/m8.env.example deploy/cloud-bench/m8.env` and edit the
    five addresses.
-3. Upload QuestDB 9.2.2 and a Java 21 runtime; set `CLUSTER_QUESTDB_HOME` and
+3. Upload QuestDB 10.2.0 and a Java 25 runtime; set `CLUSTER_QUESTDB_HOME` and
    `CLUSTER_QUESTDB_JAVA`.
 4. Run `deploy/cloud-bench/preflight.sh`. It fails unless:
    - all five hosts report **16 physical cores and one thread per core**;

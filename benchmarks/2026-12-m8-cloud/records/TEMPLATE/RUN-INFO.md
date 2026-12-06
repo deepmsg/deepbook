@@ -16,7 +16,7 @@
 | node1 | follower + questdb-sink | | | 16/16, SMT off | 200 GiB |
 | node2 | follower | | | 16/16, SMT off | 200 GiB |
 | node3 | 4 gateways + 4 benches | | | 16/16, SMT off | 100 GiB |
-| jumpbox | controller + QuestDB 9.2.2 | | | 16/16, SMT off | 300 GiB |
+| jumpbox | controller + QuestDB 10.2.0 | | | 16/16, SMT off | 300 GiB |
 
 - AZ / vSwitch / deployment set: `<fill>`
 - node0 -> node1 / node2 RTT: `<from preflight/rtt-*.txt>`

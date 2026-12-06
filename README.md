@@ -662,7 +662,7 @@ patch recipe are in [`docs/deps.md`](docs/deps.md).
 ## Cloud benchmark campaign (2026-12)
 
 The five-host M8/capacity campaign (three members, a gateway/load host and a
-Jumpbox running QuestDB 9.2.2) is described in
+Jumpbox running QuestDB 10.2.0) is described in
 [`deploy/cloud-bench/README.md`](deploy/cloud-bench/README.md). The
 pre-registration, plan and result tree are under
 [`benchmarks/2026-12-m8-cloud/`](benchmarks/2026-12-m8-cloud/). The member

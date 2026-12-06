@@ -119,6 +119,12 @@ impl Pacer {
         Some((self.first_send?, self.last_send?))
     }
 
+    /// The send interval, when the rate is finite.
+    #[must_use]
+    pub const fn interval(&self) -> Option<Duration> {
+        self.interval
+    }
+
     /// How long until the next deadline, when finite; `None` when unlimited.
     #[must_use]
     pub fn time_to_next(&self, now: Instant) -> Option<Duration> {

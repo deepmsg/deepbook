@@ -22,7 +22,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use deepbook_ouch::wire::{self, Message, ord_type, side, tif};
+use deepbook_ouch::wire::{self, Message, liquidity, ord_type, side, tif};
 
 use crate::pacer::Pacer;
 use crate::report::Report;
@@ -121,6 +121,13 @@ pub struct OuchBenchConfig {
     pub workload: Workload,
     /// Optional per-second series.
     pub series: Option<PathBuf>,
+    /// The first `cl_ord_id` (minus one) for the first connection.
+    ///
+    /// The engine's idempotency window is per account, so two processes that
+    /// both start at 1 make the second run's orders look like replays of the
+    /// first. A fresh base per process avoids that; the CLI uses the start
+    /// time unless `--cl-ord-base` says otherwise.
+    pub cl_ord_base: u64,
 }
 
 /// Why a run stopped.
@@ -176,6 +183,8 @@ pub struct OuchReport {
     pub per_connection: Vec<(u16, Report)>,
     /// The warm-up order count, so a caller can subtract the warm-up fills.
     pub warmup: u64,
+    /// The base the `cl_ord_id`s started from.
+    pub cl_ord_base: u64,
 }
 
 impl OuchReport {
@@ -186,6 +195,8 @@ impl OuchReport {
         out.push_str(&self.aggregate.to_json());
         out.push_str(",\"warmup\":");
         out.push_str(&self.warmup.to_string());
+        out.push_str(",\"cl_ord_base\":");
+        out.push_str(&self.cl_ord_base.to_string());
         out.push_str(",\"per_connection\":[");
         for (index, (seat, report)) in self.per_connection.iter().enumerate() {
             if index > 0 {
@@ -215,6 +226,7 @@ struct Connection {
     offset: usize,
     inflight: HashMap<u64, Inflight>,
     next_ordinal: u64,
+    cl_ord_base: u64,
     samples: Vec<u64>,
     completed: u64,
     rejected: u64,
@@ -230,7 +242,7 @@ struct Connection {
 }
 
 impl Connection {
-    fn connect(target: &SeatTarget) -> Result<Self, OuchError> {
+    fn connect(target: &SeatTarget, cl_ord_base: u64) -> Result<Self, OuchError> {
         let token = target
             .seat
             .token
@@ -269,6 +281,7 @@ impl Connection {
             offset: 0,
             inflight: HashMap::new(),
             next_ordinal: 0,
+            cl_ord_base,
             samples: Vec::new(),
             completed: 0,
             rejected: 0,
@@ -294,7 +307,7 @@ impl Connection {
         if self.outbound.len().saturating_sub(self.offset) >= MAX_OUTBOUND_BYTES {
             return Err(OuchError::Overloaded(self.seat.seat_id));
         }
-        let cl_ord_id = ordinal.saturating_add(1);
+        let cl_ord_id = self.cl_ord_base.wrapping_add(ordinal).wrapping_add(1);
         let message = workload.order(cl_ord_id, ordinal);
         let frame = wire::encode(&message).map_err(|error| OuchError::Wire(error.to_string()))?;
         self.outbound.extend_from_slice(&frame);
@@ -350,10 +363,17 @@ impl Connection {
             Message::OrderExecuted {
                 cl_ord_id,
                 fill_qty,
+                liquidity: fill_liquidity,
                 ..
             } => {
-                self.fills = self.fills.saturating_add(1);
-                self.filled_qty = self.filled_qty.saturating_add(fill_qty);
+                // A trade produces one OrderExecuted for each side. Workload B
+                // keeps both sides on the same seat, so counting every frame
+                // would double the trade count; the taker's frame is the one
+                // trade. The maker's frame still completes its own order.
+                if fill_liquidity == liquidity::TAKER {
+                    self.fills = self.fills.saturating_add(1);
+                    self.filled_qty = self.filled_qty.saturating_add(fill_qty);
+                }
                 self.first_report(cl_ord_id);
             }
             Message::OrderRejected { cl_ord_id, .. } => {
@@ -547,13 +567,19 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
         .ok_or_else(|| OuchError::Config("samples + warmup overflows".to_owned()))?;
 
     let mut connections = Vec::with_capacity(config.connections.len());
-    for target in &config.connections {
-        connections.push(Connection::connect(target)?);
+    for (index, target) in config.connections.iter().enumerate() {
+        let base = config
+            .cl_ord_base
+            .wrapping_add((index as u64).wrapping_mul(1_000_000_000));
+        connections.push(Connection::connect(target, base)?);
     }
 
     let start = Instant::now();
     let deadline = start + config.timeout;
     let mut pacer = Pacer::new(config.rate_per_second, total, start);
+    // One interval of lateness is normal scheduling jitter. Only a client
+    // that missed a whole deadline is "late" in the gate's sense.
+    let late_threshold = pacer.interval().unwrap_or(Duration::ZERO);
     let mut series = Series::new(config.series.as_ref(), start)?;
     let mut next_connection = 0_usize;
     let mut global_ordinal = 0_u64;
@@ -579,7 +605,7 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
         }
 
         let due = pacer.due(now);
-        if due.count > 0 && due.lateness > Duration::ZERO {
+        if due.count > 0 && due.lateness > late_threshold {
             late_orders = late_orders.saturating_add(due.count);
             max_lateness_ns =
                 max_lateness_ns.max(u64::try_from(due.lateness.as_nanos()).unwrap_or(u64::MAX));
@@ -696,6 +722,7 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
         aggregate,
         per_connection,
         warmup: config.warmup,
+        cl_ord_base: config.cl_ord_base,
     })
 }
 

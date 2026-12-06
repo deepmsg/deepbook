@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use deepbook_types::{AccountId, EMPTY_ORDER_ID, OrderId, Price, Qty, Side, SymbolId};
 
@@ -249,15 +250,40 @@ struct Slot {
 const MAX_OCCUPANCY_NUM: usize = 7;
 const MAX_OCCUPANCY_DEN: usize = 8;
 
+/// The most old-table buckets one insert scans while a migration is in
+/// flight. The rebuild is O(window) in total; this bounds one command's share
+/// of it. With 2,097,152 slots a migration takes ~4096 inserts.
+const MIGRATE_BUCKETS: usize = 512;
+/// A time bound on the same step: the bucket count alone is fine for the
+/// normal slot size, but a slow machine should not let one command's share
+/// grow past this.
+const MIGRATE_BUDGET: Duration = Duration::from_micros(50);
+
+/// The incremental rebuild of the table, driven by [`IdMap::insert`].
+///
+/// A blocking rebuild walks the window in one command's apply (measured at
+/// 278 ms for a 1,000,000-entry window). The migration drains the old table a
+/// bounded number of buckets per insert instead; lookups probe both tables
+/// until it finishes.
+struct Migration {
+    /// The table being drained, bucket by bucket. Buckets are cleared as they
+    /// are scanned, so the vector becomes the next `spare` with no extra pass.
+    old: Vec<Slot>,
+    /// The next old bucket to scan.
+    cursor: usize,
+}
+
 /// The bounded `(account, ClOrdID)` window.
 pub struct IdMap {
     slots: Vec<Slot>,
-    /// The table a rebuild sorts into. Allocated at construction so a rebuild
-    /// swaps tables instead of allocating; the two swap roles.
+    /// The next table. Pre-filled at construction so a migration swaps tables
+    /// instead of allocating, and so the first-touch page faults land at
+    /// startup rather than in a command's apply.
     spare: Vec<Slot>,
     order: VecDeque<Key>,
-    /// The queue a rebuild sorts into; the counterpart of `spare`.
-    spare_order: VecDeque<Key>,
+    /// The old table while it is being drained. A transient representation,
+    /// never snapshotted.
+    migration: Option<Migration>,
     len: usize,
     tombstones: usize,
     max_entries: usize,
@@ -281,9 +307,9 @@ impl IdMap {
             .next_power_of_two();
         Self {
             slots: vec![Slot::default(); slots_len],
-            spare: Vec::with_capacity(slots_len),
+            spare: vec![Slot::default(); slots_len],
             order: VecDeque::with_capacity(capacity),
-            spare_order: VecDeque::with_capacity(capacity),
+            migration: None,
             len: 0,
             tombstones: 0,
             max_entries: capacity,
@@ -303,16 +329,29 @@ impl IdMap {
     }
 
     /// Look up a client order id.
+    ///
+    /// A key lives in exactly one table; while a migration is in flight the
+    /// new table is probed first and the old one second.
     #[must_use]
     pub fn get(&self, account: AccountId, cl_ord_id: ClientOrderId) -> Option<Seen> {
         let key = (account, cl_ord_id);
         let (found, _) = probe(&self.slots, &key);
-        found.map(|index| self.slots[index].seen)
+        if let Some(index) = found {
+            return Some(self.slots[index].seen);
+        }
+        if let Some(migration) = &self.migration {
+            let (found, _) = probe(&migration.old, &key);
+            if let Some(index) = found {
+                return Some(migration.old[index].seen);
+            }
+        }
+        None
     }
 
     /// Insert or replace an entry. Returns the previous value, if any.
     ///
-    /// When the window is full, the oldest key is evicted first.
+    /// When the window is full, the oldest key is evicted first. Each call
+    /// also advances an in-flight migration by a bounded chunk.
     pub fn insert(
         &mut self,
         account: AccountId,
@@ -324,15 +363,22 @@ impl IdMap {
         if let Some(found) = found {
             let previous = self.slots[found].seen;
             self.slots[found].seen = seen;
+            self.migrate_step();
+            return Some(previous);
+        }
+        if let Some(previous) = self.update_old(&key, seen) {
+            self.migrate_step();
             return Some(previous);
         }
 
         if self.len >= self.max_entries {
             self.evict_oldest();
         }
-        if (self.len + self.tombstones) * MAX_OCCUPANCY_DEN >= self.slots.len() * MAX_OCCUPANCY_NUM
+        if self.migration.is_none()
+            && (self.len + self.tombstones) * MAX_OCCUPANCY_DEN
+                >= self.slots.len() * MAX_OCCUPANCY_NUM
         {
-            self.rehash();
+            self.begin_migration();
             let (_, fresh) = probe(&self.slots, &key);
             index = fresh;
         }
@@ -351,7 +397,19 @@ impl IdMap {
         };
         self.len += 1;
         self.order.push_back(key);
+        self.migrate_step();
         None
+    }
+
+    /// Update a key that is still in the old table. Returns the previous
+    /// value when it was found there.
+    fn update_old(&mut self, key: &Key, seen: Seen) -> Option<Seen> {
+        let migration = self.migration.as_mut()?;
+        let (found, _) = probe(&migration.old, key);
+        let index = found?;
+        let previous = migration.old[index].seen;
+        migration.old[index].seen = seen;
+        Some(previous)
     }
 
     /// Replace the remembered state of an existing key.
@@ -360,10 +418,16 @@ impl IdMap {
         let (found, _) = probe(&self.slots, &key);
         if let Some(index) = found {
             self.slots[index].seen = seen;
-            true
-        } else {
-            false
+            return true;
         }
+        if let Some(migration) = self.migration.as_mut() {
+            let (found, _) = probe(&migration.old, &key);
+            if let Some(index) = found {
+                migration.old[index].seen = seen;
+                return true;
+            }
+        }
+        false
     }
 
     /// Mark one key terminal with its final snapshot.
@@ -419,38 +483,84 @@ impl IdMap {
                 self.tombstones += 1;
                 return;
             }
+            if let Some(migration) = self.migration.as_mut() {
+                let (found, _) = probe(&migration.old, &key);
+                if let Some(index) = found {
+                    // The old table is being discarded; its tombstones are not
+                    // counted against the new table's occupancy.
+                    migration.old[index] = Slot {
+                        key: None,
+                        seen: Seen::default(),
+                        occupied: false,
+                        tombstone: true,
+                    };
+                    self.len -= 1;
+                    return;
+                }
+            }
         }
     }
 
-    fn rehash(&mut self) {
+    /// Start draining this table into the pre-filled spare.
+    fn begin_migration(&mut self) {
+        debug_assert!(self.migration.is_none());
+        debug_assert_eq!(self.spare.len(), self.slots.len());
         let old = std::mem::take(&mut self.slots);
-        let mut fresh = std::mem::take(&mut self.spare);
-        fresh.clear();
-        fresh.resize(old.len(), Slot::default());
-        let mut live = std::mem::take(&mut self.spare_order);
-        live.clear();
-        let mut count = 0;
-        for key in self.order.drain(..) {
-            let (found, _) = probe(&old, &key);
-            let Some(index) = found else {
-                continue;
-            };
-            let seen = old[index].seen;
-            let (_, insert) = probe(&fresh, &key);
-            fresh[insert] = Slot {
-                key: Some(key),
-                seen,
-                occupied: true,
-                tombstone: false,
-            };
-            live.push_back(key);
-            count += 1;
-        }
-        self.slots = fresh;
-        self.spare = old;
-        self.spare_order = std::mem::replace(&mut self.order, live);
-        self.len = count;
+        self.slots = std::mem::take(&mut self.spare);
+        // The new table starts empty, so only its own tombstones matter from
+        // here on; the old table's are discarded with it.
         self.tombstones = 0;
+        self.migration = Some(Migration { old, cursor: 0 });
+    }
+
+    /// Scan a bounded chunk of the old table into the new one.
+    ///
+    /// The bucket ceiling bounds the common case; the time budget catches a
+    /// machine where a bucket is unusually expensive (a cold page, a slow
+    /// probe). Both checks are per insert, so a 2M-bucket table migrates over
+    /// ~4096 inserts instead of pausing one.
+    fn migrate_step(&mut self) {
+        let Some(migration) = self.migration.as_mut() else {
+            return;
+        };
+        let step_started = Instant::now();
+        let mut scanned = 0_usize;
+        let mut checkpoint = 64_usize;
+        while migration.cursor < migration.old.len() && scanned < MIGRATE_BUCKETS {
+            let index = migration.cursor;
+            let slot = &migration.old[index];
+            if slot.occupied
+                && let Some(key) = slot.key
+            {
+                let seen = slot.seen;
+                let (_, insert) = probe(&self.slots, &key);
+                self.slots[insert] = Slot {
+                    key: Some(key),
+                    seen,
+                    occupied: true,
+                    tombstone: false,
+                };
+            }
+            migration.old[index] = Slot::default();
+            migration.cursor += 1;
+            scanned += 1;
+            if scanned >= checkpoint {
+                if step_started.elapsed() >= MIGRATE_BUDGET {
+                    break;
+                }
+                checkpoint += 64;
+            }
+        }
+        let done = self
+            .migration
+            .as_ref()
+            .is_some_and(|migration| migration.cursor >= migration.old.len());
+        if done {
+            let migration = self.migration.take().expect("a migration was running");
+            // The old table was cleared bucket by bucket as it was scanned, so
+            // it becomes the next spare without another pass.
+            self.spare = migration.old;
+        }
     }
 }
 
@@ -643,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rebuild_swaps_in_the_preallocated_spare() {
+    fn a_migration_swaps_in_the_preallocated_spare() {
         let mut map = IdMap::new(3);
         for index in 0..3 {
             map.insert(1, cl(&format!("K-{index}")), Seen::default());
@@ -652,14 +762,158 @@ mod tests {
 
         let slots = map.slots.as_ptr();
         let spare = map.spare.as_ptr();
-        assert!(map.spare.capacity() >= map.slots.len());
+        assert_eq!(map.spare.len(), map.slots.len());
 
-        map.rehash();
+        map.begin_migration();
+        assert_eq!(
+            spare,
+            map.slots.as_ptr(),
+            "the pre-filled spare becomes the table"
+        );
+        assert_eq!(
+            slots,
+            map.migration.as_ref().expect("migration").old.as_ptr(),
+            "the old table is the one being drained"
+        );
 
-        assert_eq!(slots, map.spare.as_ptr(), "the old table becomes the spare");
-        assert_eq!(spare, map.slots.as_ptr(), "the spare becomes the table");
+        while map.migration.is_some() {
+            map.migrate_step();
+        }
+
+        assert_eq!(
+            slots,
+            map.spare.as_ptr(),
+            "the drained table becomes the spare"
+        );
         assert_eq!(3, map.len());
         assert_eq!(3, map.order.len());
         assert_eq!(0, map.tombstones);
+        assert!(
+            map.spare
+                .iter()
+                .all(|slot| !slot.occupied && !slot.tombstone),
+            "the drained table is clean"
+        );
+    }
+
+    fn seen(order: u32, state: SeenState) -> Seen {
+        Seen {
+            order_id: pack(1, order),
+            state,
+            ..Seen::default()
+        }
+    }
+
+    #[test]
+    fn a_migration_preserves_lookups_updates_and_evictions() {
+        let window = 1024;
+        let mut map = IdMap::new(window);
+        for index in 0..window as u32 {
+            map.insert(
+                1,
+                cl(&format!("K{index:019}")),
+                seen(index, SeenState::Active),
+            );
+        }
+        map.begin_migration();
+        map.migrate_step();
+        assert!(
+            map.migration.is_some(),
+            "one chunk must not finish a 2048-slot table"
+        );
+
+        // Every key is findable whichever table holds it.
+        for index in 0..window as u32 {
+            assert!(map.get(1, cl(&format!("K{index:019}"))).is_some());
+        }
+
+        // The oldest is evicted while the migration is in flight; the key may
+        // still be in the old table.
+        map.insert(1, cl("K-NEW"), seen(window as u32, SeenState::Active));
+        assert!(map.get(1, cl("K0000000000000000000")).is_none());
+        assert!(map.get(1, cl("K-NEW")).is_some());
+
+        // Duplicates update in place, including in the old table.
+        for index in 1..window as u32 {
+            let previous = map.insert(
+                1,
+                cl(&format!("K{index:019}")),
+                seen(index, SeenState::Canceled),
+            );
+            assert!(previous.is_some(), "duplicate {index} must be recognised");
+        }
+
+        while map.migration.is_some() {
+            map.migrate_step();
+        }
+        assert_eq!(window, map.len());
+        assert_eq!(map.len(), map.order.len());
+        for index in 1..window as u32 {
+            let got = map.get(1, cl(&format!("K{index:019}")));
+            assert_eq!(Some(SeenState::Canceled), got.map(|entry| entry.state));
+        }
+        assert!(map.get(1, cl("K-NEW")).is_some());
+    }
+
+    #[test]
+    fn a_snapshot_mid_migration_matches_the_finished_one() {
+        let window = 1024;
+        let mut map = IdMap::new(window);
+        for index in 0..window as u32 {
+            map.insert(
+                1,
+                cl(&format!("K{index:019}")),
+                seen(index, SeenState::Active),
+            );
+        }
+        map.begin_migration();
+        map.migrate_step();
+        let midway = map.snapshot();
+        while map.migration.is_some() {
+            map.migrate_step();
+        }
+        let finished = map.snapshot();
+        assert_eq!(midway, finished, "the migration is representation only");
+    }
+
+    #[test]
+    fn the_migration_completes_and_the_spare_is_ready() {
+        let window = 1024;
+        let mut map = IdMap::new(window);
+        for index in 0..window as u32 {
+            map.insert(1, cl(&format!("K{index:019}")), Seen::default());
+        }
+        let slots = map.slots.as_ptr();
+        map.begin_migration();
+        while map.migration.is_some() {
+            map.migrate_step();
+        }
+        assert_eq!(slots, map.spare.as_ptr());
+        assert_eq!(map.spare.len(), map.slots.len());
+        assert!(
+            map.spare
+                .iter()
+                .all(|slot| !slot.occupied && !slot.tombstone)
+        );
+        assert_eq!(window, map.len());
+        assert_eq!(map.len(), map.order.len());
+    }
+
+    #[test]
+    fn a_migration_chunk_bounds_the_per_insert_work() {
+        use std::time::Instant;
+
+        let window = 20_000;
+        let mut map = IdMap::new(window);
+        let mut max = std::time::Duration::ZERO;
+        for index in 0..(window * 2) as u32 {
+            let started = Instant::now();
+            map.insert(1, cl(&format!("K{index:019}")), Seen::default());
+            max = max.max(started.elapsed());
+        }
+        assert!(
+            max < std::time::Duration::from_millis(10),
+            "one insert took {max:?}; the migration chunk must bound it"
+        );
     }
 }

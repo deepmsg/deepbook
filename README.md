@@ -648,6 +648,17 @@ and role. ADR 0008 records the market-data wiring and the admin design.
 deepmsg is pinned by revision, not by branch. The pin and the local-development
 patch recipe are in [`docs/deps.md`](docs/deps.md).
 
+## Cloud benchmark campaign (2026-12)
+
+The five-host M8/capacity campaign (three members, a gateway/load host and a
+Jumpbox running QuestDB 10.2.0) is described in
+[`deploy/cloud-bench/README.md`](deploy/cloud-bench/README.md). The
+pre-registration, plan and result tree are under
+[`benchmarks/2026-12-m8-cloud/`](benchmarks/2026-12-m8-cloud/). The member
+lifecycle is the unchanged `deploy/cluster-4host/run-cluster.sh`; the campaign
+adds four OUCH gateways, an eight-connection load, the M8 sink and the
+collection scripts.
+
 ## License
 
 Apache-2.0. See [`LICENSE`](LICENSE).

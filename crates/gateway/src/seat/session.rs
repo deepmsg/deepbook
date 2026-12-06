@@ -271,7 +271,20 @@ impl SeatSession {
         // that journal makes every new event a duplicate: no frame reaches the
         // client and no acknowledgement frees the outbox, which then overflows.
         let mut discarded = false;
-        if journal.next_seq() > bound.next_seq {
+        if bound.resynced {
+            // The engine rotated to this generation for the resync, so it must
+            // start empty. A file with this number can only be a previous
+            // cluster instance's; adopting it would leave the session waiting
+            // for sequences the resync skips. (`latest()` can pick such a stale
+            // file for the bind, which is what produces the resync in the first
+            // place.)
+            eprintln!(
+                "gateway: seat {} resynced to generation {}; discarding its journal",
+                bound.seat_id, bound.generation
+            );
+            journal = SeatJournal::reset(&self.config.journal_dir, bound.generation, 64)?;
+            discarded = true;
+        } else if journal.next_seq() > bound.next_seq {
             eprintln!(
                 "gateway: seat {} generation {} journal next {} is ahead of the bound next {}; discarding the journal",
                 bound.seat_id,
@@ -401,8 +414,11 @@ impl SeatSession {
     ///
     /// [`SeatSessionError`] for a missing bind, a sequence outside the
     /// generation, or a journal failure.
-    pub fn login(&self, requested_seq: u64) -> Result<LoginOutcome, SeatSessionError> {
-        let journal = self.journal.as_ref().ok_or(SeatSessionError::NotBound)?;
+    pub fn login(&mut self, requested_seq: u64) -> Result<LoginOutcome, SeatSessionError> {
+        let journal = self.journal.as_mut().ok_or(SeatSessionError::NotBound)?;
+        // The journal buffers a sync batch; the replay reads the file, so the
+        // buffer has to reach it first.
+        journal.sync()?;
         let plan = resolve_requested(requested_seq, journal.oldest_seq(), self.next_seq)?;
         let (first_seq, replay) = match plan {
             LoginPlan::Live { next_seq } => (next_seq, Vec::new()),
@@ -580,6 +596,9 @@ mod tests {
                 .on_event(&event(seq, &payload, false))
                 .expect("event");
         }
+        // The journal holds a sync batch in process memory; dropping the
+        // session flushes it, which is what a graceful close does.
+        drop(previous);
 
         // A fresh engine restarts the generation at one; the directory still
         // holds the previous instance's frames. The bind must start a new
@@ -603,6 +622,54 @@ mod tests {
             panic!("expected a frame");
         };
         assert_eq!(seat_seq, 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_resync_discards_the_generations_stale_journal() {
+        let directory = directory();
+        let payload = event_bytes();
+        // Generation 2 already exists on disk from an earlier instance.
+        let mut previous = SeatSession::new(config(&directory));
+        previous
+            .on_seat_bound(SeatBound {
+                seat_id: 3,
+                epoch: 1,
+                generation: 2,
+                replay_from_seq: 1,
+                next_seq: 1,
+                resynced: false,
+            })
+            .expect("bind");
+        for seq in 1..=2 {
+            let mut event = event(seq, &payload, false);
+            event.epoch = 1;
+            event.generation = 2;
+            previous.on_event(&event).expect("event");
+        }
+
+        // The engine rotated to generation 2 for a resync; the file is stale
+        // and must not be adopted.
+        let mut session = SeatSession::new(config(&directory));
+        let outcome = session
+            .on_seat_bound(SeatBound {
+                seat_id: 3,
+                epoch: 2,
+                generation: 2,
+                replay_from_seq: 7,
+                next_seq: 7,
+                resynced: true,
+            })
+            .expect("resync bind");
+        assert!(outcome.discarded_journal);
+        assert_eq!(session.last_applied_seq(), 6);
+        let mut event = event(7, &payload, false);
+        event.epoch = 2;
+        event.generation = 2;
+        let EventOutcome::Frame { seat_seq, .. } = session.on_event(&event).expect("event") else {
+            panic!("expected a frame");
+        };
+        assert_eq!(seat_seq, 7);
         let _ = fs::remove_dir_all(&directory);
     }
 

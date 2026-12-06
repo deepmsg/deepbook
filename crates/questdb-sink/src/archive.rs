@@ -102,15 +102,188 @@ impl fmt::Display for ReplayError {
 
 impl std::error::Error for ReplayError {}
 
+/// One replay's progress through this poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayPoll {
+    /// The next log position the replay has not read.
+    pub position: i64,
+    /// Fragments read in this poll.
+    pub read: usize,
+    /// The recording reached its end of stream.
+    pub end_of_stream: bool,
+    /// The recording's image was closed (the term ended).
+    pub image_closed: bool,
+}
+
+/// A replay that stays open while the recording grows.
+///
+/// The client and the archive are kept alive for the life of the term; a new
+/// term opens a new `LiveReplay` on the next recording. The caller moves the
+/// bound with [`LiveReplay::poll`] as the cluster's commit position advances.
+///
+/// The length passed to the archive is `i64::MAX - from`, not `i64::MAX`:
+/// the server computes `replay_position + replay_length`, so the former is
+/// the largest value that does not overflow for a non-zero `from`.
+pub struct LiveReplay {
+    client: Client,
+    archive: Archive,
+    subscription: i64,
+    adapter: BoundedLogAdapter,
+    recording_id: i64,
+    start: i64,
+    from: i64,
+    position: i64,
+}
+
+impl LiveReplay {
+    /// Open a replay of `recording_id` from `from_position`.
+    ///
+    /// `to_position` is `Some` for a bounded replay and `None` for a live one;
+    /// a live replay continues as the recording is extended.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError`] for the driver, the archive, or the image timeout.
+    pub fn open(
+        config: &ArchiveConfig,
+        recording_id: i64,
+        from_position: i64,
+        to_position: Option<i64>,
+    ) -> Result<Self, ReplayError> {
+        let mut client = Client::connect(&config.aeron_dir)
+            .map_err(|error| ReplayError::Client(error.to_string()))?;
+        let context = config.context();
+        let mut archive = Archive::connect(
+            &context,
+            &mut client,
+            &mut NoCredentials,
+            Handlers::default(),
+        )
+        .map_err(|error| ReplayError::Archive(error.to_string()))?;
+
+        let start = archive
+            .get_start_position(&mut client, recording_id)
+            .map_err(|error| ReplayError::Archive(error.to_string()))?;
+        let from = if from_position < 0 {
+            start
+        } else {
+            from_position.max(start)
+        };
+        let length = match to_position {
+            Some(to) => to.saturating_sub(from),
+            // See the type comment: the server adds position + length.
+            None => i64::MAX.saturating_sub(from.max(0)),
+        };
+
+        let subscription = archive
+            .replay(
+                &mut client,
+                recording_id,
+                &config.replay_channel,
+                take_stream_id(config),
+                &ReplayParams {
+                    position: from,
+                    length,
+                    ..ReplayParams::default()
+                },
+            )
+            .map_err(|error| ReplayError::Archive(error.to_string()))?;
+
+        let image = wait_for_image(&mut client, subscription)?;
+        let mut adapter = BoundedLogAdapter::new(256);
+        adapter.set_max_log_position(to_position.unwrap_or(from));
+        adapter.set_image(subscription, image);
+
+        Ok(Self {
+            client,
+            archive,
+            subscription,
+            adapter,
+            recording_id,
+            start,
+            from,
+            position: from,
+        })
+    }
+
+    /// The recording this replay reads.
+    #[must_use]
+    pub const fn recording_id(&self) -> i64 {
+        self.recording_id
+    }
+
+    /// The recording's first position.
+    #[must_use]
+    pub const fn start_position(&self) -> i64 {
+        self.start
+    }
+
+    /// Where this replay started.
+    #[must_use]
+    pub const fn from_position(&self) -> i64 {
+        self.from
+    }
+
+    /// The next unread position.
+    #[must_use]
+    pub const fn position(&self) -> i64 {
+        self.position
+    }
+
+    /// Read up to `bound`, which must not exceed the committed position.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError`] for the driver, a bad frame, or a handler error.
+    pub fn poll(
+        &mut self,
+        bound: i64,
+        handler: &mut dyn LogHandler,
+    ) -> Result<ReplayPoll, ReplayError> {
+        self.adapter.set_max_log_position(bound);
+        self.client.poll();
+        let read = self
+            .adapter
+            .poll(bound, handler)
+            .map_err(ReplayError::Container)?;
+
+        let (position, end_of_stream, image_closed) = match self.adapter.image() {
+            Some(image) => {
+                if let Some(counters) = self.client.counters_writable() {
+                    counters.set_value(image.subscriber_position_id(), image.position());
+                }
+                (
+                    image.position(),
+                    image.is_end_of_stream().unwrap_or(false),
+                    image.is_closed(),
+                )
+            }
+            None => (self.position, true, true),
+        };
+        self.position = position.max(self.position);
+        Ok(ReplayPoll {
+            position: self.position,
+            read,
+            end_of_stream,
+            image_closed,
+        })
+    }
+
+    /// Stop the replay and release the subscription.
+    pub fn close(mut self) {
+        let _ = self
+            .archive
+            .stop_all_replays(&mut self.client, self.recording_id);
+        let _ = self
+            .client
+            .remove_subscription(self.subscription, Duration::from_secs(5));
+    }
+}
+
 /// Replay `recording_id` from `from_position` up to `to_position`.
 ///
-/// Both positions are log positions; the recording of the log publication
-/// preserves them, which is why the sink compares them with the engine's own
-/// `log_pos` at all. `from_position` of `-1` means the recording's start.
-///
-/// The replay stops at `to_position`, which must not exceed what the cluster
-/// has committed. A recording whose stop is reached first ends the wait as
-/// well.
+/// A bounded wrapper around [`LiveReplay`]: the replay stops at `to_position`,
+/// which must not exceed what the cluster has committed.
 ///
 /// # Errors
 ///
@@ -122,68 +295,17 @@ pub fn replay_recording(
     to_position: i64,
     handler: &mut dyn LogHandler,
 ) -> Result<(), ReplayError> {
-    let mut client = Client::connect(&config.aeron_dir)
-        .map_err(|error| ReplayError::Client(error.to_string()))?;
-    let context = config.context();
-    let mut archive = Archive::connect(
-        &context,
-        &mut client,
-        &mut NoCredentials,
-        Handlers::default(),
-    )
-    .map_err(|error| ReplayError::Archive(error.to_string()))?;
-
-    let start = archive
-        .get_start_position(&mut client, recording_id)
-        .map_err(|error| ReplayError::Archive(error.to_string()))?;
-    let from = if from_position < 0 {
-        start
-    } else {
-        from_position.max(start)
-    };
-    if to_position <= from {
+    let mut live = LiveReplay::open(config, recording_id, from_position, Some(to_position))?;
+    if live.from_position() >= to_position {
         return Ok(());
     }
-    let length = to_position - from;
-
-    let subscription = archive
-        .replay(
-            &mut client,
-            recording_id,
-            &config.replay_channel,
-            take_stream_id(config),
-            &ReplayParams {
-                position: from,
-                length,
-                ..ReplayParams::default()
-            },
-        )
-        .map_err(|error| ReplayError::Archive(error.to_string()))?;
-
-    let image = wait_for_image(&mut client, subscription)?;
-    let mut adapter = BoundedLogAdapter::new(256);
-    adapter.set_max_log_position(to_position);
-    adapter.set_image(subscription, image);
-
     let deadline = Instant::now() + REPLAY_TIMEOUT;
     loop {
-        client.poll();
-        let read = adapter
-            .poll(to_position, handler)
-            .map_err(ReplayError::Container)?;
-
-        // The adapter deliberately does not publish this: a handler may hold
-        // the client. Publish after it returns, as the container does.
-        if let Some(image) = adapter.image()
-            && let Some(counters) = client.counters_writable()
-        {
-            counters.set_value(image.subscriber_position_id(), image.position());
-        }
-
-        if adapter.is_done() {
+        let poll = live.poll(to_position, handler)?;
+        if poll.position >= to_position || poll.end_of_stream || poll.image_closed {
             return Ok(());
         }
-        if read == 0 {
+        if poll.read == 0 {
             if Instant::now() > deadline {
                 return Err(ReplayError::Timeout(format!(
                     "the replay of {recording_id} never reached {to_position}"

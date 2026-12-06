@@ -9,3 +9,9 @@
 /bench/out/
 
 __pycache__/
+
+# Per-run cloud-bench addresses (the example is tracked)
+deploy/cloud-bench/m8.env
+
+# Locally built cloud packages
+/dist/

@@ -215,6 +215,10 @@ struct Harness {
     gateway_addr: SocketAddr,
     ouch_gateway: Option<Child>,
     ouch_addr: SocketAddr,
+    /// The engine container's metrics page.
+    container_metrics: SocketAddr,
+    /// The OUCH gateway's metrics page.
+    ouch_metrics: SocketAddr,
     seats: Option<PathBuf>,
     generation: u32,
     backend: String,
@@ -314,6 +318,12 @@ impl Harness {
             gateway_addr: "127.0.0.1:0".parse().expect("address"),
             ouch_gateway: None,
             ouch_addr: "127.0.0.1:0".parse().expect("address"),
+            container_metrics: format!("127.0.0.1:{}", base.saturating_add(70))
+                .parse()
+                .expect("metrics address"),
+            ouch_metrics: format!("127.0.0.1:{}", base.saturating_add(80))
+                .parse()
+                .expect("metrics address"),
             seats: seats_path,
             generation: 0,
             backend: backend.to_owned(),
@@ -359,7 +369,10 @@ impl Harness {
         args.push("-Ddeepbook.engine.symbol=1".to_owned());
         args.push("-Ddeepbook.engine.max-orders=1048576".to_owned());
         args.push("-Ddeepbook.engine.recent-window=1000000".to_owned());
-        args.push("-Ddeepbook.metrics.bind=off".to_owned());
+        args.push(format!(
+            "-Ddeepbook.metrics.bind={}",
+            self.container_metrics
+        ));
         args.push("-Ddeepbook.marketdata.enabled=false".to_owned());
         if let Some(seats) = &self.seats {
             args.push(format!("-Ddeepbook.seats={}", seats.display()));
@@ -482,6 +495,8 @@ impl Harness {
             self.backend.clone(),
             "--tick-us".to_owned(),
             "200".to_owned(),
+            "--metrics-bind".to_owned(),
+            self.ouch_metrics.to_string(),
         ];
         self.ouch_gateway = Some(spawn(binary, &args, &log)?);
         let deadline = Instant::now() + READY_TIMEOUT;
@@ -1244,5 +1259,143 @@ journal = "{}"
         output.status
     );
     let _ = std::fs::remove_dir_all(root);
+    let _ = &mut harness;
+}
+
+#[test]
+#[ignore = "starts a media driver, a cluster node, an OUCH gateway and the crossing bench"]
+fn the_ouch_crossing_bench_fills_one_for_one() {
+    // The seat journal fsyncs every 64 events; on a disk-backed /tmp that is
+    // the reading, not the server. The campaign puts the journals on tmpfs.
+    let root = PathBuf::from(format!(
+        "/dev/shm/deepbook-e2e-crossing-{}",
+        std::process::id()
+    ));
+    let token = "ef".repeat(32);
+    let seats = format!(
+        r#"
+[[seat]]
+seat_id = 1
+account_id = 11
+protocol = "fix"
+sender = "DEEPBOOK"
+target = "CLIENT"
+journal = "{}"
+
+[[seat]]
+seat_id = 2
+account_id = 12
+protocol = "ouch"
+token = "{token}"
+journal = "{}"
+"#,
+        root.join("fix-1").display(),
+        root.join("ouch-2").display()
+    );
+    let Some(mut harness) = Harness::start_inner("epoll", 26_700, Some(&seats)) else {
+        eprintln!("SKIPPED: the deepmsg or engine-container binaries are not built");
+        return;
+    };
+    let rate = std::env::var("CROSSING_RATE").unwrap_or_else(|_| "1000".to_owned());
+    let samples = std::env::var("CROSSING_SAMPLES").unwrap_or_else(|_| "200".to_owned());
+    let warmup = std::env::var("CROSSING_WARMUP").unwrap_or_else(|_| "20".to_owned());
+    let timeout_ms = std::env::var("CROSSING_TIMEOUT_MS").unwrap_or_else(|_| "60000".to_owned());
+    let bench = Path::new(env!("CARGO_BIN_EXE_fix-gateway"))
+        .with_file_name(format!("ouch-bench{}", std::env::consts::EXE_SUFFIX));
+    if !bench.is_file() {
+        eprintln!("SKIPPED: {} is not built", bench.display());
+        return;
+    }
+    let seats_path = harness.root.join("seats.toml");
+    let output = Process::new(&bench)
+        .args([
+            "--connect",
+            &harness.ouch_addr.to_string(),
+            "--seats",
+            &seats_path.display().to_string(),
+            "--seat",
+            "2",
+            "--rate",
+            &rate,
+            "--samples",
+            &samples,
+            "--warmup",
+            &warmup,
+            "--workload",
+            "crossing",
+            "--cl-ord-base",
+            "1",
+            "--price",
+            "10025",
+            "--qty",
+            "1",
+            "--symbol",
+            "1",
+            "--timeout-ms",
+            &timeout_ms,
+            "--json",
+        ])
+        .output()
+        .expect("run ouch-bench");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    eprintln!("{stdout}");
+    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    for (name, url) in [
+        (
+            "engine",
+            &format!("http://{}/metrics", harness.container_metrics),
+        ),
+        (
+            "gateway",
+            &format!("http://{}/metrics", harness.ouch_metrics),
+        ),
+    ] {
+        if let Ok(metrics) = Process::new("curl").args(["-s", url]).output() {
+            let text = String::from_utf8_lossy(&metrics.stdout);
+            let keep: Vec<&str> = text
+                .lines()
+                .filter(|line| {
+                    line.contains("applied_total")
+                        || line.contains("filled_total")
+                        || line.contains("filled_qty")
+                        || line.contains("orders_total")
+                        || line.contains("reports_total")
+                        || line.contains("outbound_high_water")
+                        || line.contains("ouch_bytes_written")
+                        || line.contains("pending_commands")
+                })
+                .collect();
+            eprintln!("{name} metrics: {}", keep.join(" "));
+        }
+    }
+    assert!(output.status.success(), "ouch-bench failed");
+    assert!(
+        stdout.contains(&format!(
+            "\"completed\":{}",
+            samples.parse::<u64>().unwrap() + warmup.parse::<u64>().unwrap()
+        )),
+        "expected 2200 completed: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "\"fills\":{}",
+            (samples.parse::<u64>().unwrap() + warmup.parse::<u64>().unwrap()) / 2
+        )),
+        "expected 1100 fills: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "\"filled_qty\":{}",
+            (samples.parse::<u64>().unwrap() + warmup.parse::<u64>().unwrap()) / 2
+        )),
+        "expected 1100 filled quantity: {stdout}"
+    );
+    assert!(stdout.contains("\"rejected\":0"), "rejects: {stdout}");
+    assert!(stdout.contains("\"unanswered\":0"), "unanswered: {stdout}");
+    assert!(
+        stdout.contains(&format!("\"window_sent\":{samples}")),
+        "measured window: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(harness.root.clone());
     let _ = &mut harness;
 }

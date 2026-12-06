@@ -24,6 +24,10 @@ pub struct GatewayMetrics {
     rejects_total: AtomicU64,
     /// Bytes the FIX side handed to each connection's decoder.
     fix_bytes_read_total: AtomicU64,
+    /// Bytes the DeepOUCH side read from its sockets.
+    ouch_bytes_read_total: AtomicU64,
+    /// Bytes the DeepOUCH side handed to its sockets.
+    ouch_bytes_written_total: AtomicU64,
     /// Complete application frames the decoder produced, before delivery.
     fix_orders_decoded_total: AtomicU64,
     /// Bytes queued for FIX peers or submitted but not yet written.
@@ -80,6 +84,18 @@ impl GatewayMetrics {
     #[must_use]
     pub fn fix_bytes_read_total(&self) -> u64 {
         self.fix_bytes_read_total.load(Ordering::Relaxed)
+    }
+
+    /// Bytes the DeepOUCH side read from its sockets.
+    #[must_use]
+    pub fn ouch_bytes_read_total(&self) -> u64 {
+        self.ouch_bytes_read_total.load(Ordering::Relaxed)
+    }
+
+    /// Bytes the DeepOUCH side handed to its sockets.
+    #[must_use]
+    pub fn ouch_bytes_written_total(&self) -> u64 {
+        self.ouch_bytes_written_total.load(Ordering::Relaxed)
     }
 
     /// Complete application frames the decoders produced.
@@ -176,6 +192,16 @@ impl GatewayMetrics {
             .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
+    pub(crate) fn note_ouch_bytes_read(&self, bytes: usize) {
+        self.ouch_bytes_read_total
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_ouch_bytes_written(&self, bytes: usize) {
+        self.ouch_bytes_written_total
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
     pub(crate) fn note_fix_order_decoded(&self) {
         self.fix_orders_decoded_total
             .fetch_add(1, Ordering::Relaxed);
@@ -243,6 +269,16 @@ pub fn prometheus(metrics: &GatewayMetrics) -> String {
         &mut out,
         "deepbook_gateway_fix_bytes_read_total",
         metrics.fix_bytes_read_total(),
+    );
+    push_counter(
+        &mut out,
+        "deepbook_gateway_ouch_bytes_read_total",
+        metrics.ouch_bytes_read_total(),
+    );
+    push_counter(
+        &mut out,
+        "deepbook_gateway_ouch_bytes_written_total",
+        metrics.ouch_bytes_written_total(),
     );
     push_counter(
         &mut out,
@@ -325,6 +361,8 @@ mod tests {
         metrics.note_report();
         metrics.note_reject();
         metrics.note_fix_bytes(1234);
+        metrics.note_ouch_bytes_read(99);
+        metrics.note_ouch_bytes_written(77);
         metrics.note_fix_order_decoded();
         metrics.set_outbound_bytes(567);
         metrics.set_outbound_bytes(89);

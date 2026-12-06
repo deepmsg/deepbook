@@ -270,6 +270,14 @@ pub fn run(config: &BenchConfig) -> Result<Report, ClientError> {
         unanswered: u64::try_from(state.inflight.len()).unwrap_or(u64::MAX),
         elapsed: start.elapsed(),
         samples_ns: state.samples_ns,
+        fills: 0,
+        filled_qty: 0,
+        late_orders: 0,
+        max_lateness_ns: 0,
+        // fix-bench has no separate send-window clock; its measured orders are
+        // the non-warmup sends over the same wall time.
+        window_sent: sent.saturating_sub(config.warmup),
+        window_elapsed: start.elapsed(),
     })
 }
 

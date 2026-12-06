@@ -105,10 +105,10 @@ impl Subscriber {
         if snapshot.symbol != self.symbol {
             return ApplyOutcome::WrongSymbol;
         }
-        if let Some(last) = self.last_md_seq {
-            if snapshot.md_seq < last {
-                return ApplyOutcome::DuplicateOrStale;
-            }
+        if let Some(last) = self.last_md_seq
+            && snapshot.md_seq < last
+        {
+            return ApplyOutcome::DuplicateOrStale;
         }
         self.book.install(snapshot);
         self.last_md_seq = Some(snapshot.md_seq);

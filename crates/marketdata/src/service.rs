@@ -11,7 +11,7 @@ use std::fmt;
 
 use deepbook_types::{Price, Qty, Seq, Side, SymbolId};
 
-use crate::message::{BookAction, Incremental, RecoveryRequest, RecoveryResponse, Snapshot};
+use crate::message::{BookAction, Incremental, Level, RecoveryRequest, RecoveryResponse, Snapshot};
 use crate::mirror::MirrorBook;
 
 /// Service configuration.
@@ -231,6 +231,24 @@ impl MarketDataService {
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         self.book.snapshot(self.last_md_seq)
+    }
+
+    /// The best bid with its quantity, without building a snapshot.
+    #[must_use]
+    pub fn best_bid(&self) -> Option<Level> {
+        self.book.best_bid_level()
+    }
+
+    /// The best ask with its quantity, without building a snapshot.
+    #[must_use]
+    pub fn best_ask(&self) -> Option<Level> {
+        self.book.best_ask_level()
+    }
+
+    /// Copy the top `depth` levels of each side, best first, into reusable
+    /// buffers.
+    pub fn top_levels(&self, depth: usize, bids: &mut Vec<Level>, asks: &mut Vec<Level>) {
+        self.book.top_levels(depth, bids, asks);
     }
 
     /// Replace the mirrored levels with `snapshot`, keeping this service's

@@ -867,15 +867,14 @@ impl Engine {
             None
         };
         let rejection = rejection.or_else(|| {
-            if let Some(fat) = self.config.risk.fat_finger_ticks {
-                if let (Some(price), Some(reference)) = (
+            if let Some(fat) = self.config.risk.fat_finger_ticks
+                && let (Some(price), Some(reference)) = (
                     request.price,
                     self.book.last_trade.or(self.config.risk.reference_price),
-                ) {
-                    if (i128::from(price) - i128::from(reference)).abs() > i128::from(fat) {
-                        return Some(RejectReason::FatFinger);
-                    }
-                }
+                )
+                && (i128::from(price) - i128::from(reference)).abs() > i128::from(fat)
+            {
+                return Some(RejectReason::FatFinger);
             }
             None
         });

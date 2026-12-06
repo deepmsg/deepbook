@@ -42,10 +42,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use deepbook_engine_cluster::config::{engine_config, property, seat_registry};
 use deepbook_engine_cluster::metrics as engine_metrics;
 use deepbook_engine_cluster::obs::{self, COMPONENTS, Engine as EngineComponent};
-use deepbook_engine_cluster::{EngineService, MarketDataConfig, SeatRegistry};
-use deepbook_engine_core::{EngineConfig, RiskConfig, SelfTradePrevention};
+use deepbook_engine_cluster::{EngineService, MarketDataConfig};
+use deepbook_engine_core::{RiskConfig, SelfTradePrevention};
 use deepbook_marketdata::{DeepmsgConfig, DeepmsgRecoveryResponder};
 use deepbook_types::{Price, Qty};
 use deepmsg_cluster_common::config::Properties;
@@ -229,79 +230,6 @@ fn run() -> Result<(), String> {
     agent.close().map_err(|error| error.to_string())
 }
 
-/// Parse the `deepbook.engine.*` and `deepbook.risk.*` settings.
-///
-/// # Errors
-///
-/// A malformed value, or a limit that would halt trading by accident (a
-/// zero or negative quantity/notional limit, a negative band or a
-/// non-positive reference price).
-fn engine_config(properties: &Properties) -> Result<EngineConfig, String> {
-    Ok(EngineConfig {
-        symbol: property(properties, "deepbook.engine.symbol", 1)?,
-        max_orders: property(properties, "deepbook.engine.max-orders", 65_536)?,
-        recent_order_window: property(properties, "deepbook.engine.recent-window", 100_000)?,
-        risk: risk_config(properties)?,
-    })
-}
-
-fn risk_config(properties: &Properties) -> Result<RiskConfig, String> {
-    let defaults = RiskConfig::disabled();
-    let config = RiskConfig {
-        max_order_qty: property(
-            properties,
-            "deepbook.risk.max-order-qty",
-            defaults.max_order_qty,
-        )?,
-        max_notional: property(
-            properties,
-            "deepbook.risk.max-notional",
-            defaults.max_notional,
-        )?,
-        price_band_ticks: optional(properties, "deepbook.risk.price-band-ticks")?,
-        fat_finger_ticks: optional(properties, "deepbook.risk.fat-finger-ticks")?,
-        reference_price: optional(properties, "deepbook.risk.reference-price")?,
-        max_open_orders_per_account: property(
-            properties,
-            "deepbook.risk.max-open-orders",
-            defaults.max_open_orders_per_account,
-        )?,
-        self_trade: match properties.get("deepbook.risk.self-trade") {
-            None => SelfTradePrevention::None,
-            Some(value) => parse_self_trade(value)?,
-        },
-    };
-    // A limit that is valid but would reject every order is almost always a
-    // typo; the kill switch is the deliberate way to stop the market.
-    if config.max_order_qty <= 0 {
-        return Err("deepbook.risk.max-order-qty must be positive".to_owned());
-    }
-    if config.max_notional <= 0 {
-        return Err("deepbook.risk.max-notional must be positive".to_owned());
-    }
-    if config.price_band_ticks.is_some_and(|band| band < 0) {
-        return Err("deepbook.risk.price-band-ticks must not be negative".to_owned());
-    }
-    if config.fat_finger_ticks.is_some_and(|ticks| ticks < 0) {
-        return Err("deepbook.risk.fat-finger-ticks must not be negative".to_owned());
-    }
-    if config.reference_price.is_some_and(|price| price <= 0) {
-        return Err("deepbook.risk.reference-price must be positive".to_owned());
-    }
-    Ok(config)
-}
-
-fn parse_self_trade(value: &str) -> Result<SelfTradePrevention, String> {
-    match value.to_ascii_lowercase().as_str() {
-        "none" => Ok(SelfTradePrevention::None),
-        "cancel-resting" => Ok(SelfTradePrevention::CancelResting),
-        "reject-taker" => Ok(SelfTradePrevention::RejectTaker),
-        _ => Err(format!(
-            "deepbook.risk.self-trade={value} is not one of none, cancel-resting, reject-taker"
-        )),
-    }
-}
-
 /// One line describing the effective limits, printed at startup.
 fn describe_risk(risk: &RiskConfig) -> String {
     format!(
@@ -338,59 +266,6 @@ const fn self_trade_name(value: SelfTradePrevention) -> &'static str {
         SelfTradePrevention::CancelResting => "cancel-resting",
         SelfTradePrevention::RejectTaker => "reject-taker",
     }
-}
-
-/// A `deepbook.*` setting, or its default when it is absent.
-///
-/// # Errors
-///
-/// The value is present but does not parse as `T`.
-fn property<T: std::str::FromStr>(
-    properties: &Properties,
-    name: &str,
-    default: T,
-) -> Result<T, String> {
-    match properties.get(name) {
-        None => Ok(default),
-        Some(value) => value
-            .parse()
-            .map_err(|_| format!("{name}={value} is not a valid value")),
-    }
-}
-
-/// An optional `deepbook.*` setting: absent means the check is off.
-///
-/// # Errors
-///
-/// The value is present but does not parse as `T`.
-fn optional<T: std::str::FromStr>(
-    properties: &Properties,
-    name: &str,
-) -> Result<Option<T>, String> {
-    match properties.get(name) {
-        None => Ok(None),
-        Some(value) => value
-            .parse()
-            .map(Some)
-            .map_err(|_| format!("{name}={value} is not a valid value")),
-    }
-}
-
-fn seat_registry(properties: &Properties) -> Result<Option<SeatRegistry>, String> {
-    let path = property_string(properties, "deepbook.seats", "");
-    if path.is_empty() {
-        return Ok(None);
-    }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| format!("deepbook.seats={path}: {error}"))?;
-    let registry =
-        SeatRegistry::parse(&text).map_err(|error| format!("deepbook.seats={path}: {error}"))?;
-    println!(
-        "{NAME}: seats path={path} hash={:016x} count={}",
-        SeatRegistry::config_hash(&text),
-        registry.len()
-    );
-    Ok(Some(registry))
 }
 
 fn property_string(properties: &Properties, name: &str, default: &str) -> String {
@@ -456,6 +331,7 @@ fn market_data_config(properties: &Properties, driver_dir: &Path) -> Result<Deep
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deepbook_engine_cluster::config::parse_self_trade;
 
     fn properties(pairs: &[(&str, &str)]) -> Properties {
         let mut properties = Properties::new();

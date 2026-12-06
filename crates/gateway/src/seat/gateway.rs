@@ -333,11 +333,11 @@ impl SeatGateway {
                         connection.buffer.extend_from_slice(bytes);
                     }
                     self.process_frames(id);
-                    if self.connections.contains_key(&id) {
-                        if let Err(error) = self.event_loop.start_read(id) {
-                            eprintln!("ouch-gateway: read arm: {error}");
-                            self.close(id, unbind_reasons::CLIENT_CLOSED);
-                        }
+                    if self.connections.contains_key(&id)
+                        && let Err(error) = self.event_loop.start_read(id)
+                    {
+                        eprintln!("ouch-gateway: read arm: {error}");
+                        self.close(id, unbind_reasons::CLIENT_CLOSED);
                     }
                 }
                 Err(error) => {
@@ -922,10 +922,10 @@ impl SeatGateway {
                 }
                 ConnState::Binding | ConnState::CatchingUp | ConnState::Closing => {}
             }
-            if let Some(session) = connection.session.as_mut() {
-                if let Ok(Some(ack)) = session.ack_due() {
-                    acks.push(ack);
-                }
+            if let Some(session) = connection.session.as_mut()
+                && let Ok(Some(ack)) = session.ack_due()
+            {
+                acks.push(ack);
             }
             if connection.state == ConnState::Live
                 && connection.outbound.pending() > self.config.max_outbound_bytes
@@ -1016,15 +1016,15 @@ impl SeatGateway {
         if connection.accepted {
             self.metrics.note_session_close();
         }
-        if let Some(seat_id) = connection.seat_id {
-            if self.owners.get(&seat_id) == Some(&id) {
-                self.owners.remove(&seat_id);
-                if let Some(session) = connection.session.as_ref() {
-                    if session.is_bound() {
-                        self.cluster
-                            .unbind_seat(seat_id, session.epoch(), unbind_reason);
-                    }
-                }
+        if let Some(seat_id) = connection.seat_id
+            && self.owners.get(&seat_id) == Some(&id)
+        {
+            self.owners.remove(&seat_id);
+            if let Some(session) = connection.session.as_ref()
+                && session.is_bound()
+            {
+                self.cluster
+                    .unbind_seat(seat_id, session.epoch(), unbind_reason);
             }
         }
         self.event_loop.close(id);

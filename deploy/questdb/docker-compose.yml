@@ -1,0 +1,22 @@
+# The M8 demo stack: QuestDB only; the sink is a local process.
+#
+# On this machine there is no Docker (see analysis/deepbook/plan-2026-12-05-m8-questdb-sink.md),
+# so `deploy/questdb/README.md` also gives the no-Docker path.
+services:
+  questdb:
+    image: questdb/questdb:10.2.0
+    ports:
+      - "9000:9000"   # HTTP / web console / ILP-over-HTTP
+      - "9009:9009"   # ILP over TCP
+      - "8812:8812"   # Postgres wire
+    volumes:
+      - questdb-data:/var/lib/questdb
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  questdb-data:

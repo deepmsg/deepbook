@@ -217,16 +217,15 @@ impl Processes {
             ("node", self.node.as_mut(), node_log),
             ("container", self.container.as_mut(), container_log),
         ] {
-            if let Some(child) = slot {
-                if let Some(status) = child
+            if let Some(child) = slot
+                && let Some(status) = child
                     .try_wait()
                     .map_err(|error| format!("{name} wait: {error}"))?
-                {
-                    return Err(format!(
-                        "the {name} exited while starting ({status}):\n{}",
-                        tail(log)
-                    ));
-                }
+            {
+                return Err(format!(
+                    "the {name} exited while starting ({status}):\n{}",
+                    tail(log)
+                ));
             }
         }
         Ok(())

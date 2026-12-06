@@ -14,12 +14,13 @@ members = [
     "crates/io",
     "crates/http",
     "crates/spike",
+    "crates/questdb-sink",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "Apache-2.0"
 repository = "https://github.com/deepmsg/deepbook"
 
@@ -35,6 +36,11 @@ deepmsg-cluster-common = { git = "https://github.com/deepmsg/deepmsg", rev = "98
 deepmsg-cluster-service = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
 deepmsg-driver = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
 deepmsg-log = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
+deepmsg-archive = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
+
+# The M8 sink's destination and checkpoint.
+questdb-rs = { version = "7.3", default-features = false, features = ["sync-sender-http", "ring-crypto", "tls-native-certs"] }
+crc32c = "0.6"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

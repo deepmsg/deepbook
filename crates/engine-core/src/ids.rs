@@ -252,11 +252,22 @@ const MAX_OCCUPANCY_DEN: usize = 8;
 
 /// The most old-table buckets one insert scans while a migration is in
 /// flight. The rebuild is O(window) in total; this bounds one command's share
-/// of it. With 2,097,152 slots a migration takes ~4096 inserts.
-const MIGRATE_BUCKETS: usize = 512;
+/// of it.
+///
+/// Sixteen, not the 512 this was first written with. A 2,097,152-bucket
+/// migration is ~59 ms of CPU. At 512 buckets per insert it finished in
+/// ~4,096 inserts, but each of those inserts paid ~14 µs extra. At 160k–180k
+/// orders/s the client sends every 5.6–6.3 µs, so for those ~59 ms the engine
+/// applied slower than the client sent and the open-loop backlog grew into a
+/// triangle (measured 2026-12-06: 2,463–2,526 orders outstanding and a p99.9
+/// of ≈32 ms at 180k/s). Sixteen buckets cost ~0.45 µs per insert and spread
+/// the same ~59 ms over ~131,072 inserts, below the interval at every rate
+/// the bench has reached.
+const MIGRATE_BUCKETS: usize = 16;
 /// A time bound on the same step: the bucket count alone is fine for the
 /// normal slot size, but a slow machine should not let one command's share
-/// grow past this.
+/// grow past this. The check runs every 64 buckets, so when
+/// `MIGRATE_BUCKETS` is below that the bucket ceiling is the only bound.
 const MIGRATE_BUDGET: Duration = Duration::from_micros(50);
 
 /// The incremental rebuild of the table, driven by [`IdMap::insert`].
@@ -518,7 +529,7 @@ impl IdMap {
     /// The bucket ceiling bounds the common case; the time budget catches a
     /// machine where a bucket is unusually expensive (a cold page, a slow
     /// probe). Both checks are per insert, so a 2M-bucket table migrates over
-    /// ~4096 inserts instead of pausing one.
+    /// ~131,072 inserts instead of pausing one.
     fn migrate_step(&mut self) {
         let Some(migration) = self.migration.as_mut() else {
             return;
@@ -897,6 +908,34 @@ mod tests {
         );
         assert_eq!(window, map.len());
         assert_eq!(map.len(), map.order.len());
+    }
+
+    #[test]
+    fn a_migration_takes_the_buckets_in_bounded_steps() {
+        let window = 1024;
+        let mut map = IdMap::new(window);
+        for index in 0..window as u32 {
+            map.insert(
+                1,
+                cl(&format!("K{index:019}")),
+                seen(index, SeenState::Active),
+            );
+        }
+        map.begin_migration();
+        let steps = map.slots.len().div_ceil(MIGRATE_BUCKETS);
+        assert!(steps > 1, "the test table must need more than one step");
+        for step in 1..steps {
+            map.migrate_step();
+            assert!(
+                map.migration.is_some(),
+                "the migration finished after {step} of {steps} steps"
+            );
+        }
+        map.migrate_step();
+        assert!(
+            map.migration.is_none(),
+            "the migration did not finish in {steps} steps"
+        );
     }
 
     #[test]

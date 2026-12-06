@@ -216,8 +216,6 @@ pub struct SeatGateway {
     malformed: HashMap<u16, MalformedBudget>,
     /// The previous tick's cluster connectivity, for the loss transition.
     cluster_connected: bool,
-    /// The numbers this process publishes.
-    metrics: Arc<GatewayMetrics>,
 }
 
 impl fmt::Debug for SeatGateway {
@@ -251,7 +249,6 @@ impl SeatGateway {
             owners: HashMap::new(),
             malformed: HashMap::new(),
             cluster_connected: true,
-            metrics,
         })
     }
 

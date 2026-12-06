@@ -18,8 +18,23 @@ crates.io, so the dependency is a git dependency pinned to a revision.
 Wired in the root `Cargo.toml` under `[workspace.dependencies]` at:
 
 ```
-03a7797
+98f4ed0
 ```
+
+The bump from `03a7797` takes three deepmsg batches (#189–#191) and changes
+no API deepbook calls:
+
+- `#189` (`6202dd8`) — the ingress image cleans to the reader's target, not one
+  fixed 16 KiB step. At high rates the fixed step lagged the byte stream and
+  could clear live frames on a reused term partition.
+- `#190` (`fcdda82`) — the send batch setting is read, and its pair is checked
+  at start.
+- `#191` (`98f4ed0`) — the image cleaning runs on the conductor, as the
+  reference has it, recovering the tail the #189 fix cost.
+
+The four-host smoke and the cloud campaign's preflight must be rerun against
+the new binaries; the deepmsg stamp (`target/release/deepbook-deps.txt`) moves
+with them.
 
 The bump from `654ece4` takes eight deepmsg batches (#181–#188) and changes
 nothing in this repository's source: `cargo check --workspace`, `clippy` and

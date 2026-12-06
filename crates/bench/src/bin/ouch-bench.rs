@@ -14,7 +14,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deepbook_bench::obs::{self, COMPONENTS, Tool};
 use deepbook_bench::ouch::{OuchBenchConfig, SeatTarget, Workload, run};
@@ -87,6 +87,9 @@ impl Options {
         let mut timeout = Duration::from_secs(60);
         let mut workload = Workload::Pipe { price, qty, symbol };
         let mut series: Option<PathBuf> = None;
+        let mut cl_ord_base = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as u64);
         let mut json = false;
 
         let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -161,6 +164,11 @@ impl Options {
                     };
                 }
                 "--series" => series = Some(PathBuf::from(value("--series")?)),
+                "--cl-ord-base" => {
+                    cl_ord_base = value("--cl-ord-base")?
+                        .parse()
+                        .map_err(|_| "--cl-ord-base must be a number".to_owned())?;
+                }
                 "--json" => json = true,
                 "--help" | "-h" => {
                     println!(
@@ -232,6 +240,7 @@ impl Options {
                 timeout,
                 workload,
                 series,
+                cl_ord_base,
             },
             rate,
             samples,

@@ -29,9 +29,14 @@ for host in $HOSTS; do
     echo "== $host"
     scp -q -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$PKG" "$host:$REMOTE"
     ssh -o BatchMode=yes "$host" "test \"\$(sha256sum '$REMOTE' | cut -d' ' -f1)\" = '$SHA'"
-    ssh -o BatchMode=yes "$host" "mkdir -p /root/deepbook && tar -C / -xzf '$REMOTE' && \
-        if [ -f /opt/questdb-10.2.0.tgz ]; then mkdir -p /opt && tar -C /opt -xzf /opt/questdb-10.2.0.tgz; fi && \
-        if [ -f /opt/jdk-25.tgz ]; then mkdir -p /opt && tar -C /opt -xzf /opt/jdk-25.tgz; fi"
+    # The archive carries the staging machine's uid/gid and a ./root entry.
+    # As root, --no-overwrite-dir keeps the existing /root metadata and
+    # --no-same-owner makes the files root-owned; without both, extracting as
+    # uid 1000 chowns /root and sshd's StrictModes then refuses root's key.
+    ssh -o BatchMode=yes "$host" "mkdir -p /root/deepbook && \
+        tar --no-same-owner --no-overwrite-dir -C / -xzf '$REMOTE' && \
+        if [ -f /opt/questdb-10.2.0.tgz ]; then mkdir -p /opt && tar --no-same-owner -C /opt -xzf /opt/questdb-10.2.0.tgz; fi && \
+        if [ -f /opt/jdk-25.tgz ]; then mkdir -p /opt && tar --no-same-owner -C /opt -xzf /opt/jdk-25.tgz; fi"
     # The tarball's manifest is under the extracted tree; verify it where it
     # landed.
     ssh -o BatchMode=yes "$host" "set -euo pipefail; \

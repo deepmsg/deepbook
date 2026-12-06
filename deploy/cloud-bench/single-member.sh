@@ -13,7 +13,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 NODE=0
 HOST=$(cb_member_host "$NODE")
-IP=$(cb_member_ip "$NODE")
+IP=$(cb_member_data_ip "$NODE")
 DIR=$(cb_member_dir "$NODE")
 DRIVER=$(cb_member_driver_dir "$NODE")
 CLIENT=$(cb_client_host)
@@ -53,6 +53,13 @@ appointed_leader=$NODE
 engine_symbol=$CLUSTER_ENGINE_SYMBOL
 engine_max_orders=$CLUSTER_ENGINE_MAX_ORDERS
 engine_recent_window=$CLUSTER_ENGINE_RECENT_WINDOW
+media=${CLUSTER_MEDIA:-udp}
+dpdk_pci=${CLUSTER_DPDK_PCI:-}
+dpdk_prefix=${CLUSTER_DPDK_PREFIX:-24}
+dpdk_eal_args=${CLUSTER_DPDK_EAL_ARGS:-}
+dpdk_ephemeral_ports=${CLUSTER_DPDK_EPHEMERAL_PORTS:-24600-24700}
+dpdk_mempool_size=${CLUSTER_DPDK_MEMPOOL_SIZE:-65535}
+dpdk_static_neighbours=${CLUSTER_DPDK_STATIC_NEIGHBOURS:-}
 log_dir=$CLUSTER_LOG_DIR
 log_level=$CLUSTER_LOG_LEVEL
 log_roll=$CLUSTER_LOG_ROLL
@@ -69,12 +76,12 @@ client_driver_start() {
     cat >"$tmp" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-exec taskset -c $CLUSTER_CLIENT_CPU '$CLUSTER_DEEPMSG_DIR/target/release/deepmsg-archiving-media-driver' \\
+exec taskset -c $CLUSTER_CLIENT_CPU '$CLUSTER_CLIENT_DEEPMSG_DIR/target/release/deepmsg-archiving-media-driver' \\
     -Ddeepmsg.dir='$CLUSTER_DRIVER_ROOT/client/aeron' \\
     -Daeron.dir='$CLUSTER_DRIVER_ROOT/client/aeron' \\
     -Ddeepmsg.dir.delete.on.start=false -Daeron.dir.delete.on.start=false \\
     -Daeron.archive.dir='$CDIR/archive' \\
-    -Daeron.archive.control.channel='aeron:udp?endpoint=$(cb_client_ip):$((BASE + 43))' \\
+    -Daeron.archive.control.channel='aeron:udp?endpoint=$(cb_client_data_ip):$((BASE + 43))' \\
     -Daeron.archive.control.response.stream.id=20 \\
     -Daeron.archive.local.control.channel='aeron:ipc?term-length=64k' \\
     -Daeron.archive.local.control.stream.id=10 \\
@@ -90,6 +97,7 @@ EOF
 
 up() {
     write_properties
+    if [ "${CLUSTER_MEDIA:-udp}" = "dpdk" ]; then "$HERE/dpdk.sh" bind "$NODE"; fi
     cb_note "single-member cluster on node$NODE"
     cb_ssh "$HOST" "cd '$DIR' && bash member-node.sh start '$DIR'" || cb_die "member-node.sh failed"
     cb_ssh "$HOST" "for _ in \$(seq 1 600); do test -s '$DIR/up' && exit 0; sleep 0.2; done; exit 1" \
@@ -107,6 +115,7 @@ down() {
     "$HERE/gateways.sh" stop || true
     cb_kill_pidfile "$CLIENT" "$CDIR/driver.pid"
     cb_ssh "$HOST" "cd '$DIR' && bash member-node.sh stop '$DIR'" || true
+    if [ "${CLUSTER_MEDIA:-udp}" = "dpdk" ]; then "$HERE/dpdk.sh" unbind "$NODE" || true; fi
 }
 
 status() {

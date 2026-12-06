@@ -42,8 +42,17 @@ _host() { # <member>
     esac
 }
 
-_ip() { # <member> -> its address
+_ip() { # <member> -> its control address
     _host "$1" | sed 's/.*@//'
+}
+
+_data_ip() { # <member> -> the address the cluster's UDP channels name
+    local v="CLUSTER_NODE${1}_DATA_IP"
+    printf '%s' "${!v:-$(_ip "$1")}"
+}
+
+_client_data_ip() {
+    printf '%s' "${CLUSTER_CLIENT_DATA_IP:-$(_client_ip)}"
 }
 
 _client_host() { printf '%s' "$CLUSTER_CLIENT_SSH"; }
@@ -85,7 +94,7 @@ _daemon() { # <ssh-target> <command> <log>
 _members_string() {
     local out="" i h
     for ((i = 0; i < MEMBERS; i++)); do
-        h=$(_ip "$i")
+        h=$(_data_ip "$i")
         out+="${i},${h}:$((BASE + i)),${h}:$((BASE + 10 + i)),${h}:$((BASE + 20 + i)),"
         out+="${h}:0,${h}:$((BASE + 40 + i))|"
     done
@@ -95,14 +104,15 @@ _members_string() {
 _ingress_endpoints() {
     local out="" i
     for ((i = 0; i < MEMBERS; i++)); do
-        out+="${i}=$(_ip "$i"):$((BASE + i)),"
+        out+="${i}=$(_data_ip "$i"):$((BASE + i)),"
     done
     printf '%s' "${out%,}"
 }
 
 _member_properties() { # <member> <file>
-    local i=$1 file=$2 h
-    h=$(_ip "$i")
+    local i=$1 file=$2 h m
+    h=$(_data_ip "$i")
+    m=$(_ip "$i")
     {
         echo "member_id=$i"
         echo "node_id=node$i"
@@ -112,14 +122,35 @@ _member_properties() { # <member> <file>
         echo "driver_dir=$(_driver_dir "$i")"
         echo "archive_dir=$(_mdir "$i")/archive"
         echo "cluster_dir=$(_mdir "$i")/cluster"
-        echo "driver=$CLUSTER_DEEPMSG_DIR/target/release/deepmsg-archiving-media-driver"
+        if [ "${CLUSTER_MEDIA:-udp}" = "dpdk" ]; then
+            # The combined archiving driver never hands the DPDK stack to its
+            # conductor. The separate media driver is the one that opens the
+            # port; the archive attaches to it. DEDICATED keeps the sender and
+            # receiver off the conductor's thread, and the archive's own
+            # recorder/replayer/conductor also get their own threads.
+            echo "driver=$CLUSTER_DEEPMSG_DIR/target/release/deepmsg-driver"
+            echo "archive=$CLUSTER_DEEPMSG_DIR/target/release/deepmsg-archive"
+            echo "archive_cpu=${CLUSTER_ARCHIVE_CPU:-4,5,6}"
+            echo "archive_threading=DEDICATED"
+        else
+            echo "driver=$CLUSTER_DEEPMSG_DIR/target/release/deepmsg-archiving-media-driver"
+            echo "archive_threading=DEDICATED"
+        fi
         echo "cluster_node=$CLUSTER_DEEPMSG_DIR/target/release/deepmsg-cluster-node"
         echo "container=$CLUSTER_DEEPBOOK_DIR/target/release/engine-container"
         echo "cnc_dump=$CLUSTER_DEEPMSG_DIR/target/release/cnc-dump"
-        echo "archive_control=aeron:udp?endpoint=${h}:$((BASE + 40 + i))"
-        echo "ingress_channel=aeron:udp?term-length=128k|endpoint=${h}:$((BASE + i))"
-        echo "consensus_channel=aeron:udp?term-length=128k|endpoint=${h}:$((BASE + 10 + i))"
-        echo "threading_mode=$CLUSTER_THREADING_MODE"
+        # The archive's control channel must be UDP. With DPDK the data NIC is
+        # gone from the kernel, so the archive control lives on the management
+        # NIC; the cluster's own channels stay on the data addresses.
+        echo "archive_control=aeron:udp?endpoint=${m}:$((BASE + 40 + i))"
+        echo "ingress_channel=aeron:udp?term-length=16m|endpoint=${h}:$((BASE + i))"
+        echo "consensus_channel=aeron:udp?term-length=16m|endpoint=${h}:$((BASE + 10 + i))"
+        if [ "${CLUSTER_MEDIA:-udp}" = "dpdk" ]; then
+            echo "threading_mode=DEDICATED"
+        else
+            echo "threading_mode=$CLUSTER_THREADING_MODE"
+        fi
+        echo "driver_cpus=${CLUSTER_DRIVER_CPUS:-}"
         echo "driver_conductor_cpu=$CLUSTER_DRIVER_CONDUCTOR_CPU"
         echo "driver_sender_cpu=$CLUSTER_DRIVER_SENDER_CPU"
         echo "driver_receiver_cpu=$CLUSTER_DRIVER_RECEIVER_CPU"
@@ -132,6 +163,14 @@ _member_properties() { # <member> <file>
         echo "engine_symbol=$CLUSTER_ENGINE_SYMBOL"
         echo "engine_max_orders=$CLUSTER_ENGINE_MAX_ORDERS"
         echo "engine_recent_window=$CLUSTER_ENGINE_RECENT_WINDOW"
+        echo "diag=${CLUSTER_DIAG:-}"
+        echo "media=${CLUSTER_MEDIA:-udp}"
+        echo "dpdk_pci=${CLUSTER_DPDK_PCI:-}"
+        echo "dpdk_prefix=${CLUSTER_DPDK_PREFIX:-24}"
+        echo "dpdk_eal_args=${CLUSTER_DPDK_EAL_ARGS:-}"
+        echo "dpdk_ephemeral_ports=${CLUSTER_DPDK_EPHEMERAL_PORTS:-24600-24700}"
+        echo "dpdk_mempool_size=${CLUSTER_DPDK_MEMPOOL_SIZE:-65535}"
+        echo "dpdk_static_neighbours=${CLUSTER_DPDK_STATIC_NEIGHBOURS:-}"
         echo "log_dir=$CLUSTER_LOG_DIR"
         echo "log_level=$CLUSTER_LOG_LEVEL"
         echo "log_roll=$CLUSTER_LOG_ROLL"
@@ -265,28 +304,87 @@ _member_stop() { # <member>
 _client_driver_start() {
     local cdir
     cdir=$(_client_dir)
+    # The client driver serves every gateway from one process. Its agents
+    # busy-spin, so on a host that also runs the gateways and the bench an
+    # unpinned driver lands on their cores and starves them in bursts. Pin it
+    # to its own cores. The combined archiving driver refuses DEDICATED (it
+    # runs the driver and the archive on one thread), so DEDICATED runs the
+    # media driver alone, as the members do; the campaign never uses a client
+    # archive (the sink reads node1's recording).
+    local threading=${CLUSTER_CLIENT_THREADING_MODE:-$CLUSTER_THREADING_MODE}
+    local media=${CLUSTER_CLIENT_MEDIA:-${CLUSTER_MEDIA:-udp}}
+    local bin=$CLUSTER_CLIENT_DEEPMSG_DIR/target/release
     local args=(
         "-Ddeepmsg.dir=$(_client_driver_dir)" "-Daeron.dir=$(_client_driver_dir)"
         -Ddeepmsg.dir.delete.on.start=false -Daeron.dir.delete.on.start=false
-        "-Daeron.archive.dir=$cdir/archive"
-        "-Daeron.archive.control.channel=aeron:udp?endpoint=$(_client_ip):$((BASE + 43))"
-        -Daeron.archive.control.response.stream.id=20
-        -Daeron.archive.local.control.channel=aeron:ipc?term-length=64k
-        -Daeron.archive.local.control.stream.id=10
-        "-Daeron.threading.mode=$CLUSTER_THREADING_MODE"
+        "-Daeron.threading.mode=$threading"
+        # On DPDK a sleeping agent is not there to take the frames the port's
+        # receive ring holds; the driver warns and a full ring drops them.
+        # `backoff` is the driver default; the members set `spin` already.
+        "-Daeron.conductor.idle.strategy=spin"
+        "-Daeron.sender.idle.strategy=spin"
+        "-Daeron.receiver.idle.strategy=spin"
+        # The DPDK benchmark's media settings (E1 run-batch.sh:247-249). The 2m
+        # receive window is validated against SO_RCVBUF, so the buffer has to
+        # be raised with it; on the client driver every channel is DPDK, so
+        # these feed the check and the media's ring sizing only.
+        "-Daeron.rcv.initial.window.length=2m"
+        "-Daeron.socket.so_sndbuf=2m"
+        "-Daeron.socket.so_rcvbuf=2m"
     )
-    if [ "$CLUSTER_THREADING_MODE" = DEDICATED ]; then
-        args+=("-Daeron.conductor.cpu.affinity=$CLUSTER_DRIVER_CONDUCTOR_CPU"
-               "-Daeron.sender.cpu.affinity=$CLUSTER_DRIVER_SENDER_CPU"
-               "-Daeron.receiver.cpu.affinity=$CLUSTER_DRIVER_RECEIVER_CPU")
+    if [ "$media" = dpdk ]; then
+        local pci=${CLUSTER_CLIENT_DPDK_PCI:-${CLUSTER_DPDK_PCI:-0000:00:06.0}}
+        local eal=${CLUSTER_CLIENT_DPDK_EAL_ARGS:-"-a $pci --iova-mode=pa"}
+        local neighbours=${CLUSTER_CLIENT_DPDK_STATIC_NEIGHBOURS:-${CLUSTER_DPDK_STATIC_NEIGHBOURS:-}}
+        args+=("-Ddeepmsg.dpdk.enabled=true"
+               "-Ddeepmsg.dpdk.port=$pci"
+               "-Ddeepmsg.dpdk.eal.args=$eal"
+               "-Ddeepmsg.dpdk.ipv4.address=$(_client_data_ip)/${CLUSTER_DPDK_PREFIX:-24}"
+               "-Ddeepmsg.dpdk.ephemeral.ports=${CLUSTER_CLIENT_DPDK_EPHEMERAL_PORTS:-24700-24800}"
+               "-Ddeepmsg.dpdk.mempool.size=${CLUSTER_CLIENT_DPDK_MEMPOOL_SIZE:-65535}")
+        if [ -n "$neighbours" ]; then
+            local peers
+            peers=$(printf '%s' "$neighbours" | tr ',' '\n' | grep -v "^$(_client_data_ip)=" | paste -sd, -)
+            [ -n "$peers" ] && args+=("-Ddeepmsg.dpdk.static.neighbours=$peers")
+        fi
+        _CLIENT_SCRIPT_ENV="export AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=dpdk"
     fi
-    _client_script "$cdir" driver.sh - "$CLUSTER_DEEPMSG_DIR/target/release/deepmsg-archiving-media-driver" \
-        "${args[@]}"
+    if [ "$threading" = DEDICATED ]; then
+        args+=("-Daeron.conductor.cpu.affinity=${CLUSTER_CLIENT_DRIVER_CONDUCTOR_CPU:-$CLUSTER_DRIVER_CONDUCTOR_CPU}"
+               "-Daeron.sender.cpu.affinity=${CLUSTER_CLIENT_DRIVER_SENDER_CPU:-$CLUSTER_DRIVER_SENDER_CPU}"
+               "-Daeron.receiver.cpu.affinity=${CLUSTER_CLIENT_DRIVER_RECEIVER_CPU:-$CLUSTER_DRIVER_RECEIVER_CPU}")
+        _client_script "$cdir" driver.sh "${CLUSTER_CLIENT_DRIVER_CPUS:--}" \
+            "$bin/deepmsg-driver" "${args[@]}"
+        _client_start "$cdir/driver.sh" "$cdir/driver.log" "$cdir/driver.pid"
+        for _ in $(seq 1 200); do
+            _on "$(_client_host)" "test -f '$(_client_driver_dir)/cnc.dat'" 2>/dev/null && break
+            sleep 0.1
+        done
+        unset _CLIENT_SCRIPT_ENV
+        _on "$(_client_host)" "test -f '$(_client_driver_dir)/cnc.dat'" || {
+            echo "the client's driver never published its CnC file" >&2
+            _on "$(_client_host)" "tail -20 '$cdir/driver.log'" >&2 || true
+            return 1
+        }
+        return 0
+    fi
+    # SHARED fallback: the combined archiving driver, which also carries the
+    # client archive.
+    args+=("-Daeron.archive.dir=$cdir/archive"
+           "-Daeron.archive.control.channel=aeron:udp?endpoint=$(_client_data_ip):$((BASE + 43))"
+           -Daeron.archive.control.response.stream.id=20
+           -Daeron.archive.local.control.channel=aeron:ipc?term-length=64k
+           -Daeron.archive.local.control.stream.id=10
+           "-Daeron.archive.threading.mode=$threading"
+           "-Daeron.archive.idle.strategy=${CLUSTER_CLIENT_ARCHIVE_IDLE:-backoff}")
+    _client_script "$cdir" driver.sh "${CLUSTER_CLIENT_DRIVER_CPUS:--}" \
+        "$bin/deepmsg-archiving-media-driver" "${args[@]}"
     _client_start "$cdir/driver.sh" "$cdir/driver.log" "$cdir/driver.pid"
     for _ in $(seq 1 200); do
         _on "$(_client_host)" "test -f '$(_client_driver_dir)/cnc.dat'" 2>/dev/null && break
         sleep 0.1
     done
+    unset _CLIENT_SCRIPT_ENV
     _on "$(_client_host)" "test -f '$(_client_driver_dir)/cnc.dat'" || {
         echo "the client's driver never published its CnC file" >&2
         _on "$(_client_host)" "tail -20 '$cdir/driver.log'" >&2 || true
@@ -302,9 +400,9 @@ _gateway_start() {
         --session-dir "$cdir/sessions"
         --cluster
         --driver-dir "$(_client_driver_dir)"
-        --ingress-channel "aeron:udp?term-length=128k"
+        --ingress-channel "aeron:udp?term-length=16m"
         --ingress-endpoints "$(_ingress_endpoints)"
-        --egress-channel "aeron:udp?endpoint=$(_client_ip):0"
+        --egress-channel "aeron:udp?endpoint=$(_client_data_ip):0"
         --tick-us 200
         --backend epoll
         --journal-sync batch --journal-batch 64
@@ -343,6 +441,9 @@ _client_script() { # <dir> <name> <cpu|-> <binary> [args...]
             if [ -n "$CLUSTER_LOG_ROLL" ]; then
                 echo "export DEEPMSG_LOG_ROLL=$(printf '%q' "$CLUSTER_LOG_ROLL")"
             fi
+        fi
+        if [ -n "${_CLIENT_SCRIPT_ENV:-}" ]; then
+            echo "$_CLIENT_SCRIPT_ENV"
         fi
         if [ "$cpu" = "-" ]; then
             printf 'exec "%s"' "$binary"
@@ -388,12 +489,12 @@ cmd_list() {
     echo "members         $MEMBERS, one per host"
     local i
     for ((i = 0; i < MEMBERS; i++)); do
-        echo "  $i: $(_host "$i")  ingress :$((BASE + i))  consensus :$((BASE + 10 + i))  log :$((BASE + 20 + i))  archive :$((BASE + 40 + i))"
+        echo "  $i: $(_host "$i")  data $(_data_ip "$i")  ingress :$((BASE + i))  consensus :$((BASE + 10 + i))  log :$((BASE + 20 + i))  archive :$((BASE + 40 + i))"
     done
     echo "members string  $(_members_string)"
     echo "client          $(_client_host)"
     echo "  gateway       fix-gateway on :$FIX_PORT, ingress endpoints $(_ingress_endpoints)"
-    echo "  ingress channel aeron:udp?term-length=128k (the endpoint is substituted per leader)"
+    echo "  ingress channel aeron:udp?term-length=16m (the endpoint is substituted per leader)"
     echo "  egress        aeron:udp?endpoint=$(_client_ip):0"
     echo "run root        $CLUSTER_RUN_ROOT (on each host)"
     echo "observability   ${CLUSTER_OBS_SSH:-not deployed (CLUSTER_OBS_SSH is empty)}"
@@ -410,9 +511,17 @@ _check_binaries() {
             _on "$host" "test -x '$CLUSTER_DEEPMSG_DIR/target/release/$bin'" 2>/dev/null || {
                 echo "missing on $host: $CLUSTER_DEEPMSG_DIR/target/release/$bin" >&2; problems=1; }
         done
+        if [ "${CLUSTER_MEDIA:-udp}" = "dpdk" ]; then
+            for bin in deepmsg-driver deepmsg-archive; do
+                _on "$host" "test -x '$CLUSTER_DEEPMSG_DIR/target/release/$bin'" 2>/dev/null || {
+                    echo "missing on $host: $CLUSTER_DEEPMSG_DIR/target/release/$bin" >&2; problems=1; }
+            done
+        fi
         _on "$host" "test -x '$CLUSTER_DEEPBOOK_DIR/target/release/engine-container'" 2>/dev/null || {
             echo "missing on $host: $CLUSTER_DEEPBOOK_DIR/target/release/engine-container" >&2; problems=1; }
     done
+    _on "$(_client_host)" "test -x '$CLUSTER_CLIENT_DEEPMSG_DIR/target/release/deepmsg-archiving-media-driver'" 2>/dev/null || {
+        echo "missing on the client: $CLUSTER_CLIENT_DEEPMSG_DIR/target/release/deepmsg-archiving-media-driver" >&2; problems=1; }
     for bin in fix-gateway fix-bench; do
         _on "$(_client_host)" "test -x '$CLUSTER_DEEPBOOK_DIR/target/release/$bin'" 2>/dev/null || {
             echo "missing on the client: $CLUSTER_DEEPBOOK_DIR/target/release/$bin" >&2; problems=1; }
@@ -430,6 +539,7 @@ cmd_up() {
     for ((i = 0; i < MEMBERS; i++)); do _member_stop "$i"; done
     _client_kill gateway
     _client_kill driver
+    _client_kill archive
     _on "$(_client_host)" "rm -rf '$(_client_driver_dir)'" || true
 
     echo "== members"
@@ -604,6 +714,7 @@ cmd_down() {
     for ((i = 0; i < MEMBERS; i++)); do _member_stop "$i"; done
     _client_kill gateway
     _client_kill driver
+    _client_kill archive
     _on "$(_client_host)" "pkill -9 -f '[g]ateway.sh' 2>/dev/null || true" || true
     echo "down"
 }

@@ -31,6 +31,12 @@ for host in $HOSTS; do
     for bin in deepmsg-archiving-media-driver deepmsg-cluster-node deepmsg-cluster-tool cnc-dump; do
         need "$host" "/root/deepbook/deepmsg/target/release/$bin"
     done
+    for bin in deepmsg-archiving-media-driver deepmsg-driver deepmsg-archive deepmsg-cluster-node deepmsg-cluster-tool cnc-dump; do
+        need "$host" "/opt/deepmsg-dpdk/target/release/$bin"
+    done
+    for bin in deepmsg-cluster-node deepmsg-media-driver; do
+        need "$host" "/opt/deepmsg-cpp-dpdk/bin/$bin"
+    done
     need "$host" /root/deepbook/deepbook/target/release/engine-container
 done
 
@@ -66,6 +72,19 @@ if [ -n "$JUMP" ]; then
     ssh -o BatchMode=yes "$JUMP" "test -x /opt/questdb-10.2.0/questdb.sh" \
         || { echo "missing QuestDB 10.2.0 on $JUMP" >&2; fail=1; }
 fi
+
+# The DPDK trees must actually link DPDK. A normal build copied into the DPDK
+# directory would pass the file check and then fall back to the kernel.
+for host in $HOSTS; do
+    for bin in /opt/deepmsg-dpdk/target/release/deepmsg-archiving-media-driver \
+               /opt/deepmsg-dpdk/target/release/deepmsg-driver \
+               /opt/deepmsg-cpp-dpdk/bin/deepmsg-cluster-node; do
+        if ssh -o BatchMode=yes "$host" "test -x '$bin'" 2>/dev/null; then
+            ssh -o BatchMode=yes "$host" "nm -a '$bin' | grep -q rte_eal_init" \
+                || { echo "$bin on $host does not link DPDK" >&2; fail=1; }
+        fi
+    done
+done
 
 [ "$fail" -eq 0 ] || exit 1
 echo "cloud-check-bins: ok"

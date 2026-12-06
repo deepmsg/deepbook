@@ -59,13 +59,14 @@ cluster directory stay with the run root: those have to survive the run.
 
 Taken from `crates/spike/src/nodes.rs` with the member's address substituted:
 
-- ingress and consensus: `aeron:udp?term-length=128k|endpoint=<host>:<port>`
-- log: `aeron:udp?term-length=512k` — **no endpoint**: a three-member cluster
+- ingress and consensus: `aeron:udp?term-length=16m|endpoint=<host>:<port>`
+- log: `aeron:udp?term-length=64m` — **no endpoint**: a three-member cluster
   publishes to the others and the module applies `control-mode=manual` itself.
   An endpoint here makes followers time out with "failed to join live log".
+  The reference cluster benchmark's value; the old 512k here was 128x smaller.
 - control, replay, snapshot, local archive control: `aeron:ipc`
 - replication: `aeron:udp?endpoint=<host>:0` (the port is resolved at run time)
-- the gateway's ingress: `aeron:udp?term-length=128k` plus
+- the gateway's ingress: `aeron:udp?term-length=16m` plus
   `--ingress-endpoints 0=<host>:<port>,…`; the client library substitutes the
   endpoint of whichever member the leader is.
 - the gateway's egress template: `aeron:udp?endpoint=<client host>:0`

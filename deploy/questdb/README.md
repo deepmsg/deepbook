@@ -22,7 +22,8 @@ Without Docker (this host):
     mkdir -p /tmp/questdb && cd /tmp/questdb
     curl -LO https://github.com/questdb/questdb/releases/download/10.2.0/questdb-10.2.0-no-jre-bin.tar.gz
     tar xzf questdb-10.2.0-no-jre-bin.tar.gz
-    ./questdb-10.2.0/bin/questdb.sh start -d /tmp/questdb/root
+    mv questdb-10.2.0-no-jre-bin questdb-10.2.0
+    ./questdb-10.2.0/questdb.sh start -d /tmp/questdb/root
 
 Then create the tables **before the first replay**:
 

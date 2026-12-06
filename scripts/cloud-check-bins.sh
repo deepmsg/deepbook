@@ -61,10 +61,10 @@ for host in $HOSTS $CLIENT; do
 done
 
 if [ -n "$JUMP" ]; then
-    ssh -o BatchMode=yes "$JUMP" "test -x /opt/jdk-21/bin/java" \
-        || { echo "missing Java 21 on $JUMP" >&2; fail=1; }
-    ssh -o BatchMode=yes "$JUMP" "test -x /opt/questdb-9.2.2/bin/questdb.sh" \
-        || { echo "missing QuestDB 9.2.2 on $JUMP" >&2; fail=1; }
+    ssh -o BatchMode=yes "$JUMP" "test -x /opt/jdk-25/bin/java" \
+        || { echo "missing Java 25 on $JUMP" >&2; fail=1; }
+    ssh -o BatchMode=yes "$JUMP" "test -x /opt/questdb-10.2.0/questdb.sh" \
+        || { echo "missing QuestDB 10.2.0 on $JUMP" >&2; fail=1; }
 fi
 
 [ "$fail" -eq 0 ] || exit 1

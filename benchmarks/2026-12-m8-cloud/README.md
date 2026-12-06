@@ -13,7 +13,7 @@ the result tree for the five-host campaign described by
 - **Suite 3**: three-member cluster, Workload B, stepped ramp, gateway and
   engine attribution.
 - **Suite 4**: the M8 sink on node1 following node1's local recording while
-  QuestDB 9.2.2 ingests on the Jumpbox: A1 / B / B2 / A2, the frozen-Quarkus
+  QuestDB 10.2.0 ingests on the Jumpbox: A1 / B / B2 / A2, the frozen-Quarkus
   cell, SIGKILL of the sink, SIGKILL of QuestDB, and the TCA queries.
 - **Suite 5**: the same sink on node1 across a `kill -9` of node0: term 0 ->
   term 1, with the old leader's uncommitted tail excluded.

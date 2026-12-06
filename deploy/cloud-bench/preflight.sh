@@ -124,9 +124,9 @@ done
 cb_note "QuestDB"
 cb_ssh "$(cb_jump_host)" "'$CLUSTER_QUESTDB_JAVA' -version" >"$PRE/java.txt" 2>&1 \
     || cb_die "the Jumpbox has no Java at $CLUSTER_QUESTDB_JAVA"
-cb_ssh "$(cb_jump_host)" "test -x '$CLUSTER_QUESTDB_HOME/bin/questdb.sh'" \
+cb_ssh "$(cb_jump_host)" "test -x '$CLUSTER_QUESTDB_HOME/questdb.sh'" \
     || cb_die "the Jumpbox has no QuestDB at $CLUSTER_QUESTDB_HOME"
-cb_ssh "$(cb_jump_host)" "curl -sS -o /dev/null -w '%{http_code}\\n' 'http://127.0.0.1:9000/status'" \
+cb_ssh "$(cb_jump_host)" "curl -sS -o /dev/null -w '%{http_code}\\n' 'http://127.0.0.1:9000/'" \
     >"$PRE/questdb-status.txt" 2>&1 || true
 
 cb_note "cluster-4host view"

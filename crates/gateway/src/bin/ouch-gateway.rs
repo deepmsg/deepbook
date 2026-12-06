@@ -19,6 +19,16 @@ use deepbook_gateway::seat::{SeatGateway, SeatGatewayConfig, SeatRegistry};
 use deepbook_gateway::{ClusterEngineConfig, SessionKey};
 use deepbook_io::BackendKind;
 
+fn parse_metrics_bind(value: &str) -> Result<Option<SocketAddr>, String> {
+    if value == "off" {
+        return Ok(None);
+    }
+    let bind: SocketAddr = value
+        .parse()
+        .map_err(|_| format!("--metrics-bind {value}: expected IP:PORT or off"))?;
+    Ok(Some(bind))
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -77,6 +87,12 @@ fn run() -> Result<(), String> {
     config.tick = Duration::from_micros(options.tick_us);
     config.backend = options.backend;
     let metrics = Arc::new(GatewayMetrics::default());
+    if let Some(bind) = options.metrics_bind {
+        let page = Arc::clone(&metrics);
+        deepbook_http::serve_metrics(bind, move || deepbook_gateway::metrics::prometheus(&page))
+            .map_err(|error| format!("cannot serve metrics on {bind}: {error}"))?;
+        println!("ouch-gateway metrics on {bind}");
+    }
     let mut gateway = SeatGateway::new(config, metrics)
         .map_err(|error| format!("cannot start the seat gateway: {error}"))?;
     println!(
@@ -104,6 +120,7 @@ struct Options {
     new_leader_timeout_ms: Option<i64>,
     tick_us: u64,
     backend: BackendKind,
+    metrics_bind: Option<SocketAddr>,
 }
 
 impl Options {
@@ -122,6 +139,7 @@ impl Options {
             new_leader_timeout_ms: None,
             tick_us: 100_000,
             backend: BackendKind::Epoll,
+            metrics_bind: None,
         };
         let mut arguments = std::env::args().skip(1);
         while let Some(argument) = arguments.next() {
@@ -170,10 +188,14 @@ impl Options {
                         other => return Err(format!("unknown backend {other}")),
                     };
                 }
+                "--metrics-bind" => {
+                    options.metrics_bind = parse_metrics_bind(&value()?)?;
+                }
                 "--help" | "-h" => {
                     println!(
                         "ouch-gateway --driver-dir DIR [--bind ADDR] [--seats FILE] \
-                         [--ingress-channel CH] [--egress-channel CH] [--backend epoll|uring]"
+                         [--ingress-channel CH] [--egress-channel CH] [--backend epoll|uring] \
+                         [--tick-us N] [--new-leader-timeout-ms N] [--metrics-bind IP:PORT|off]"
                     );
                     std::process::exit(0);
                 }
@@ -181,5 +203,20 @@ impl Options {
             }
         }
         Ok(options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_bind_accepts_an_address_or_off() {
+        assert_eq!(None, parse_metrics_bind("off").expect("off"));
+        assert_eq!(
+            Some("127.0.0.1:26881".parse().expect("address")),
+            parse_metrics_bind("127.0.0.1:26881").expect("address")
+        );
+        assert!(parse_metrics_bind("nonsense").is_err());
     }
 }

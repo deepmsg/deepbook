@@ -151,6 +151,32 @@ impl SeatJournal {
         })
     }
 
+    /// Open a fresh journal for `generation`, removing any file an earlier
+    /// cluster instance left under the same name.
+    ///
+    /// Generations are assigned by the seat outbox and start again at one with
+    /// a fresh engine, while the journal directory outlives the gateway. A
+    /// same-generation journal can therefore hold a previous instance's
+    /// frames; both seat sessions detect that case and discard it here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn reset(
+        directory: impl AsRef<Path>,
+        generation: u64,
+        sync_every: u32,
+    ) -> Result<Self, SeatJournalError> {
+        let directory = directory.as_ref();
+        let path = directory.join(format!("gen-{generation}.journal"));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(SeatJournalError::Io { path, source }),
+        }
+        Self::open_with_sync(directory, generation, sync_every)
+    }
+
     /// The file path.
     #[must_use]
     pub fn path(&self) -> &Path {

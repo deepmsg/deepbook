@@ -5,7 +5,9 @@
 //! capacity differ from the cluster's would apply a different command sequence
 //! and diverge silently.
 
-use deepbook_engine_core::{EngineConfig, RiskConfig, SelfTradePrevention};
+use deepbook_engine_core::{
+    DEFAULT_MIGRATE_BUCKETS, EngineConfig, MAX_MIGRATE_BUCKETS, RiskConfig, SelfTradePrevention,
+};
 use deepmsg_cluster_common::config::Properties;
 
 use crate::seats::SeatRegistry;
@@ -16,10 +18,21 @@ use crate::seats::SeatRegistry;
 ///
 /// A malformed value, or a limit that would halt trading by accident.
 pub fn engine_config(properties: &Properties) -> Result<EngineConfig, String> {
+    let migrate_buckets: usize = property(
+        properties,
+        "deepbook.engine.migrate-buckets",
+        DEFAULT_MIGRATE_BUCKETS,
+    )?;
+    if !(1..=MAX_MIGRATE_BUCKETS).contains(&migrate_buckets) {
+        return Err(format!(
+            "deepbook.engine.migrate-buckets={migrate_buckets} must be 1..={MAX_MIGRATE_BUCKETS}"
+        ));
+    }
     Ok(EngineConfig {
         symbol: property(properties, "deepbook.engine.symbol", 1)?,
         max_orders: property(properties, "deepbook.engine.max-orders", 65_536)?,
         recent_order_window: property(properties, "deepbook.engine.recent-window", 100_000)?,
+        migrate_buckets,
         risk: risk_config(properties)?,
     })
 }

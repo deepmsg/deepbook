@@ -250,24 +250,31 @@ struct Slot {
 const MAX_OCCUPANCY_NUM: usize = 7;
 const MAX_OCCUPANCY_DEN: usize = 8;
 
-/// The most old-table buckets one insert scans while a migration is in
-/// flight. The rebuild is O(window) in total; this bounds one command's share
-/// of it.
+/// The default number of old-table buckets one insert scans while a migration
+/// is in flight. The rebuild is O(window) in total; this bounds one command's
+/// share of it.
 ///
-/// Sixteen, not the 512 this was first written with. A 2,097,152-bucket
-/// migration is ~59 ms of CPU. At 512 buckets per insert it finished in
-/// ~4,096 inserts, but each of those inserts paid ~14 µs extra. At 160k–180k
-/// orders/s the client sends every 5.6–6.3 µs, so for those ~59 ms the engine
-/// applied slower than the client sent and the open-loop backlog grew into a
-/// triangle (measured 2026-12-06: 2,463–2,526 orders outstanding and a p99.9
-/// of ≈32 ms at 180k/s). Sixteen buckets cost ~0.45 µs per insert and spread
-/// the same ~59 ms over ~131,072 inserts, below the interval at every rate
-/// the bench has reached.
-const MIGRATE_BUCKETS: usize = 16;
+/// Eight, not the 512 this was first written with nor the sixteen the first
+/// fix used. A 2,097,152-bucket migration is ~59 ms of CPU. At 512 buckets
+/// per insert it finished in ~4,096 inserts but charged ~14 µs to each; at
+/// 160k–180k orders/s that turned the ~59 ms into an open-loop backlog
+/// triangle (2,463–2,526 outstanding, p99.9 ≈32 ms). Sixteen charged
+/// ~0.45 µs per insert and spread it over ~131,072 inserts: clean through
+/// 360k, but at 400k/s the 2.17 + 0.45 µs per order leaves the engine at
+/// ~382k/s, below the arrival rate, and the triangle returned (5,299
+/// outstanding, p99.9 25 ms, measured 2026-12-06). Eight charges ~0.225 µs
+/// per insert (~2.4 µs/order, ~417k/s) and simply stays in flight over
+/// ~262,144 inserts (~0.7 s at 400k/s).
+///
+/// A deployment can override this with `deepbook.engine.migrate-buckets`.
+pub const DEFAULT_MIGRATE_BUCKETS: usize = 8;
+/// The largest migration step. A larger step concentrates the same ~59 ms
+/// into fewer commands; 512 is the value this was originally written with.
+pub const MAX_MIGRATE_BUCKETS: usize = 512;
 /// A time bound on the same step: the bucket count alone is fine for the
 /// normal slot size, but a slow machine should not let one command's share
-/// grow past this. The check runs every 64 buckets, so when
-/// `MIGRATE_BUCKETS` is below that the bucket ceiling is the only bound.
+/// grow past this. The check runs every 64 buckets, so when the step is
+/// below that the bucket ceiling is the only bound.
 const MIGRATE_BUDGET: Duration = Duration::from_micros(50);
 
 /// The incremental rebuild of the table, driven by [`IdMap::insert`].
@@ -298,12 +305,19 @@ pub struct IdMap {
     len: usize,
     tombstones: usize,
     max_entries: usize,
+    /// How many old-table buckets one insert drains during a migration.
+    migrate_buckets: usize,
 }
 
 impl IdMap {
-    /// A table that remembers `capacity` client order ids.
+    /// A table that remembers `capacity` client order ids, draining a
+    /// rebuilding table at most `migrate_buckets` buckets per insert.
+    ///
+    /// The step is clamped to `1..=MAX_MIGRATE_BUCKETS`: zero would never
+    /// finish the migration, and a value above the old constant would turn
+    /// the rebuild back into a burst.
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, migrate_buckets: usize) -> Self {
         let capacity = capacity.max(2);
         // **Two** slots per window entry, rounded up, not one. The window's
         // live entries occupy at most half the table, which leaves the
@@ -324,6 +338,7 @@ impl IdMap {
             len: 0,
             tombstones: 0,
             max_entries: capacity,
+            migrate_buckets: migrate_buckets.clamp(1, MAX_MIGRATE_BUCKETS),
         }
     }
 
@@ -466,14 +481,18 @@ impl IdMap {
     /// # Errors
     ///
     /// More entries than the configured capacity.
-    pub fn restore(entries: &[SeenEntry], capacity: usize) -> Result<Self, SnapshotError> {
+    pub fn restore(
+        entries: &[SeenEntry],
+        capacity: usize,
+        migrate_buckets: usize,
+    ) -> Result<Self, SnapshotError> {
         if entries.len() > capacity {
             return Err(SnapshotError::WindowTooSmall {
                 entries: entries.len(),
                 capacity,
             });
         }
-        let mut map = Self::new(capacity);
+        let mut map = Self::new(capacity, migrate_buckets);
         for entry in entries {
             map.insert(entry.account, entry.cl_ord_id, entry.seen);
         }
@@ -529,7 +548,7 @@ impl IdMap {
     /// The bucket ceiling bounds the common case; the time budget catches a
     /// machine where a bucket is unusually expensive (a cold page, a slow
     /// probe). Both checks are per insert, so a 2M-bucket table migrates over
-    /// ~131,072 inserts instead of pausing one.
+    /// ~262,144 inserts instead of pausing one.
     fn migrate_step(&mut self) {
         let Some(migration) = self.migration.as_mut() else {
             return;
@@ -537,7 +556,7 @@ impl IdMap {
         let step_started = Instant::now();
         let mut scanned = 0_usize;
         let mut checkpoint = 64_usize;
-        while migration.cursor < migration.old.len() && scanned < MIGRATE_BUCKETS {
+        while migration.cursor < migration.old.len() && scanned < self.migrate_buckets {
             let index = migration.cursor;
             let slot = &migration.old[index];
             if slot.occupied
@@ -660,7 +679,7 @@ mod tests {
 
     #[test]
     fn the_window_finds_and_updates_entries() {
-        let mut map = IdMap::new(8);
+        let mut map = IdMap::new(8, DEFAULT_MIGRATE_BUCKETS);
         let seen = Seen {
             order_id: pack(1, 3),
             state: SeenState::Active,
@@ -682,7 +701,7 @@ mod tests {
 
     #[test]
     fn the_window_evicts_the_oldest_key() {
-        let mut map = IdMap::new(3);
+        let mut map = IdMap::new(3, DEFAULT_MIGRATE_BUCKETS);
         for index in 0..3 {
             let id = cl(&format!("C-{index}"));
             let seen = Seen {
@@ -707,7 +726,7 @@ mod tests {
     #[test]
     fn the_window_rebuilds_before_the_table_fills() {
         let window = 4_096;
-        let mut map = IdMap::new(window);
+        let mut map = IdMap::new(window, DEFAULT_MIGRATE_BUCKETS);
         for index in 0..(window * 8) {
             map.insert(
                 1,
@@ -731,7 +750,7 @@ mod tests {
 
     #[test]
     fn the_window_reuses_tombstones() {
-        let mut map = IdMap::new(2);
+        let mut map = IdMap::new(2, DEFAULT_MIGRATE_BUCKETS);
         let seen = Seen::default();
         map.insert(1, cl("A"), seen);
         map.insert(1, cl("B"), seen);
@@ -744,7 +763,7 @@ mod tests {
 
     #[test]
     fn a_reused_tombstone_is_no_longer_counted() {
-        let mut map = IdMap::new(8);
+        let mut map = IdMap::new(8, DEFAULT_MIGRATE_BUCKETS);
         let key = (2, cl("REUSED"));
         let index = hash(&key) & (map.slots.len() - 1);
         // Plant a tombstone exactly where the key's probe starts, so the
@@ -765,7 +784,7 @@ mod tests {
 
     #[test]
     fn a_migration_swaps_in_the_preallocated_spare() {
-        let mut map = IdMap::new(3);
+        let mut map = IdMap::new(3, DEFAULT_MIGRATE_BUCKETS);
         for index in 0..3 {
             map.insert(1, cl(&format!("K-{index}")), Seen::default());
         }
@@ -818,7 +837,7 @@ mod tests {
     #[test]
     fn a_migration_preserves_lookups_updates_and_evictions() {
         let window = 1024;
-        let mut map = IdMap::new(window);
+        let mut map = IdMap::new(window, DEFAULT_MIGRATE_BUCKETS);
         for index in 0..window as u32 {
             map.insert(
                 1,
@@ -869,7 +888,7 @@ mod tests {
     #[test]
     fn a_snapshot_mid_migration_matches_the_finished_one() {
         let window = 1024;
-        let mut map = IdMap::new(window);
+        let mut map = IdMap::new(window, DEFAULT_MIGRATE_BUCKETS);
         for index in 0..window as u32 {
             map.insert(
                 1,
@@ -890,7 +909,7 @@ mod tests {
     #[test]
     fn the_migration_completes_and_the_spare_is_ready() {
         let window = 1024;
-        let mut map = IdMap::new(window);
+        let mut map = IdMap::new(window, DEFAULT_MIGRATE_BUCKETS);
         for index in 0..window as u32 {
             map.insert(1, cl(&format!("K{index:019}")), Seen::default());
         }
@@ -913,7 +932,7 @@ mod tests {
     #[test]
     fn a_migration_takes_the_buckets_in_bounded_steps() {
         let window = 1024;
-        let mut map = IdMap::new(window);
+        let mut map = IdMap::new(window, DEFAULT_MIGRATE_BUCKETS);
         for index in 0..window as u32 {
             map.insert(
                 1,
@@ -922,7 +941,7 @@ mod tests {
             );
         }
         map.begin_migration();
-        let steps = map.slots.len().div_ceil(MIGRATE_BUCKETS);
+        let steps = map.slots.len().div_ceil(map.migrate_buckets);
         assert!(steps > 1, "the test table must need more than one step");
         for step in 1..steps {
             map.migrate_step();
@@ -943,7 +962,7 @@ mod tests {
         use std::time::Instant;
 
         let window = 20_000;
-        let mut map = IdMap::new(window);
+        let mut map = IdMap::new(window, DEFAULT_MIGRATE_BUCKETS);
         let mut max = std::time::Duration::ZERO;
         for index in 0..(window * 2) as u32 {
             let started = Instant::now();

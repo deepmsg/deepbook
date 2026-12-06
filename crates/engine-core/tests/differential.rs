@@ -9,8 +9,8 @@
 //! engine's unit tests and would double the oracle's semantics.
 
 use deepbook_engine_core::{
-    BookView, CancelOrder, ClientOrderId, Command, Engine, EngineConfig, Event, LevelView,
-    NewOrder, OrdType, OrderView, ReplaceOrder, RiskConfig, TimeInForce,
+    BookView, CancelOrder, ClientOrderId, Command, DEFAULT_MIGRATE_BUCKETS, Engine, EngineConfig,
+    Event, LevelView, NewOrder, OrdType, OrderView, ReplaceOrder, RiskConfig, TimeInForce,
 };
 use deepbook_types::{AccountId, Price, Qty, Side};
 use proptest::prelude::*;
@@ -462,6 +462,7 @@ proptest! {
             symbol: SYMBOL,
             max_orders: 4_096,
             recent_order_window: 4_096,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             risk: RiskConfig::disabled(),
         };
         let mut engine = Engine::new(config);

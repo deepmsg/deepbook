@@ -85,7 +85,7 @@ impl Workload {
                 flags: 0,
             },
             Self::Crossing { price, qty, symbol } => {
-                let (order_side, order_tif) = if ordinal % 2 == 0 {
+                let (order_side, order_tif) = if ordinal.is_multiple_of(2) {
                     (side::BUY, tif::DAY)
                 } else {
                     (side::SELL, tif::IOC)

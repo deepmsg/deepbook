@@ -16,13 +16,14 @@ fn main() -> ExitCode {
         Ok(stats) => {
             println!(
                 "questdb-sink: messages={} events={} rows={} flushes={} destination={:?} \
-                 log_pos={} md_seq={}",
+                 log_pos={} replay_position={} md_seq={}",
                 stats.messages,
                 stats.events,
                 stats.rows,
                 stats.flushes,
                 stats.destination,
                 stats.log_pos,
+                stats.replay_position,
                 stats.md_seq
             );
             println!(

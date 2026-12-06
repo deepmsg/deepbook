@@ -21,6 +21,19 @@ pub struct Report {
     pub elapsed: Duration,
     /// RTT samples in nanoseconds, warmup excluded.
     pub samples_ns: Vec<u64>,
+    /// Fill reports seen (each `OrderExecuted` is one fill).
+    pub fills: u64,
+    /// Total quantity of those fills.
+    pub filled_qty: u64,
+    /// Orders sent after their absolute deadline had already passed.
+    pub late_orders: u64,
+    /// The largest lateness observed when a due order was sent.
+    pub max_lateness_ns: u64,
+    /// Orders queued inside the measured window.
+    pub window_sent: u64,
+    /// Wall time from the first measured send to the last measured send.
+    /// Unlike `elapsed`, this excludes the drain.
+    pub window_elapsed: Duration,
 }
 
 /// The numbers a table or a JSON line carries.
@@ -105,6 +118,18 @@ impl Report {
         sent / seconds
     }
 
+    /// Orders per second over the measured send window (drain excluded).
+    #[must_use]
+    pub fn window_rate_per_second(&self) -> f64 {
+        let seconds = self.window_elapsed.as_secs_f64();
+        if seconds <= 0.0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)] // a counter, not an exact integer
+        let sent = self.window_sent as f64;
+        sent / seconds
+    }
+
     /// A human table row set (the bench binary prints this unless `--json`).
     #[must_use]
     pub fn to_table(&self) -> String {
@@ -118,6 +143,16 @@ impl Report {
             self.unanswered,
             self.elapsed.as_secs_f64(),
             self.rate_per_second()
+        ));
+        out.push_str(&format!(
+            "fills={} filled_qty={} late={} max_lateness={:.1}us window={} orders {:.3}s {:.0}/s\n",
+            self.fills,
+            self.filled_qty,
+            self.late_orders,
+            self.max_lateness_ns as f64 / 1_000.0,
+            self.window_sent,
+            self.window_elapsed.as_secs_f64(),
+            self.window_rate_per_second()
         ));
         if summary.count == 0 {
             out.push_str("no RTT samples\n");
@@ -151,12 +186,23 @@ impl Report {
             ("deepbook_bench_completed", self.completed),
             ("deepbook_bench_rejected", self.rejected),
             ("deepbook_bench_unanswered", self.unanswered),
+            ("deepbook_bench_fills", self.fills),
+            ("deepbook_bench_filled_qty", self.filled_qty),
+            ("deepbook_bench_late_orders", self.late_orders),
             ("deepbook_bench_timestamp_seconds", timestamp_seconds),
         ] {
             out.push_str(&format!("{name} {value}\n"));
         }
         for (name, value) in [
             ("deepbook_bench_rate_per_s", self.rate_per_second()),
+            (
+                "deepbook_bench_window_rate_per_s",
+                self.window_rate_per_second(),
+            ),
+            (
+                "deepbook_bench_max_lateness_us",
+                self.max_lateness_ns as f64 / 1_000.0,
+            ),
             ("deepbook_bench_rtt_min_us", micros(summary.min_ns)),
             ("deepbook_bench_rtt_p50_us", micros(summary.p50_ns)),
             ("deepbook_bench_rtt_p90_us", micros(summary.p90_ns)),
@@ -176,6 +222,8 @@ impl Report {
         let summary = self.summary();
         format!(
             "{{\"sent\":{},\"completed\":{},\"rejected\":{},\"unanswered\":{},\
+             \"fills\":{},\"filled_qty\":{},\"late_orders\":{},\"max_lateness_ns\":{},\
+             \"window_sent\":{},\"window_ms\":{},\"window_rate_per_s\":{:.3},\
              \"elapsed_ms\":{},\"rate_per_s\":{:.3},\
              \"rtt_ns\":{{\"count\":{},\"min\":{},\"mean\":{},\"p50\":{},\
              \"p90\":{},\"p99\":{},\"p999\":{},\"max\":{},\
@@ -184,6 +232,13 @@ impl Report {
             self.completed,
             self.rejected,
             self.unanswered,
+            self.fills,
+            self.filled_qty,
+            self.late_orders,
+            self.max_lateness_ns,
+            self.window_sent,
+            self.window_elapsed.as_millis(),
+            self.window_rate_per_second(),
             self.elapsed.as_millis(),
             self.rate_per_second(),
             summary.count,
@@ -222,6 +277,12 @@ mod tests {
             unanswered: 0,
             elapsed: Duration::from_secs(1),
             samples_ns: samples.to_vec(),
+            fills: 0,
+            filled_qty: 0,
+            late_orders: 0,
+            max_lateness_ns: 0,
+            window_sent: samples.len() as u64,
+            window_elapsed: Duration::from_secs(1),
         }
     }
 

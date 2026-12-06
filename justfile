@@ -91,3 +91,38 @@ questdb-demo *args:
 # M8: kill the sink mid-projection and check the tables end bit-exact.
 questdb-chaos *args:
     ./deploy/questdb/chaos.sh {{args}}
+
+# --- cloud-bench: the five-host M8/capacity campaign (deploy/cloud-bench) ---
+# Results live under benchmarks/2026-12-m8-cloud/records/<run-id>.
+cloud-bench-preflight:
+    ./deploy/cloud-bench/preflight.sh
+
+cloud-bench-p1:
+    ./deploy/cloud-bench/campaign.sh p1
+
+cloud-bench-suite1:
+    ./deploy/cloud-bench/campaign.sh suite1
+
+cloud-bench-suite2:
+    ./deploy/cloud-bench/campaign.sh suite2
+
+cloud-bench-suite3:
+    ./deploy/cloud-bench/campaign.sh suite3
+
+cloud-bench-suite4:
+    ./deploy/cloud-bench/campaign.sh suite4
+
+cloud-bench-suite5:
+    ./deploy/cloud-bench/campaign.sh suite5
+
+cloud-bench-all:
+    ./deploy/cloud-bench/campaign.sh all
+
+cloud-bench-package *args:
+    ./scripts/cloud-package.sh {{args}}
+
+cloud-bench-upload *args:
+    ./scripts/cloud-upload.sh {{args}}
+
+cloud-bench-check RUN_DIR:
+    ./deploy/cloud-bench/artifacts.sh check --run-dir {{RUN_DIR}}

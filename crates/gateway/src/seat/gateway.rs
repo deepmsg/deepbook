@@ -215,6 +215,8 @@ pub struct SeatGateway {
     malformed: HashMap<u16, MalformedBudget>,
     /// The previous tick's cluster connectivity, for the loss transition.
     cluster_connected: bool,
+    /// The numbers this process publishes.
+    metrics: Arc<GatewayMetrics>,
 }
 
 impl fmt::Debug for SeatGateway {
@@ -237,7 +239,8 @@ impl SeatGateway {
     /// cannot be reached.
     pub fn new(config: SeatGatewayConfig, metrics: Arc<GatewayMetrics>) -> io::Result<Self> {
         let event_loop = deepbook_io::open(config.backend, config.bind)?;
-        let cluster = SeatClusterEngine::connect_with(config.cluster.clone(), metrics)
+        let cluster_metrics = Arc::clone(&metrics);
+        let cluster = SeatClusterEngine::connect_with(config.cluster.clone(), cluster_metrics)
             .map_err(|error| io::Error::other(error.to_string()))?;
         Ok(Self {
             config,
@@ -247,6 +250,7 @@ impl SeatGateway {
             owners: HashMap::new(),
             malformed: HashMap::new(),
             cluster_connected: true,
+            metrics,
         })
     }
 
@@ -322,6 +326,7 @@ impl SeatGateway {
             Event::Read { id, result } => match result {
                 Ok(0) => self.close(id, unbind_reasons::CLIENT_CLOSED),
                 Ok(count) => {
+                    self.metrics.note_ouch_bytes_read(count);
                     let bytes = self.event_loop.read_data(id).get(..count).unwrap_or(&[]);
                     if let Some(connection) = self.connections.get_mut(&id) {
                         connection.last_inbound = Instant::now();
@@ -342,10 +347,12 @@ impl SeatGateway {
             },
             Event::Written { id, result } => match result {
                 Ok(count) => {
+                    self.metrics.note_ouch_bytes_written(count);
                     if let Some(connection) = self.connections.get_mut(&id) {
                         connection.outbound.written(count);
                         connection.writing = false;
                     }
+                    self.refresh_outbound_metrics();
                     self.flush(id);
                 }
                 Err(error) => {
@@ -431,6 +438,7 @@ impl SeatGateway {
                 Message::EnterOrder { .. }
                 | Message::CancelOrder { .. }
                 | Message::ReplaceOrder { .. } => {
+                    self.metrics.note_order();
                     self.handle_order(id, message);
                     self.connections.contains_key(&id)
                 }
@@ -485,6 +493,7 @@ impl SeatGateway {
     }
 
     fn login_rejected(&mut self, id: u64, reason: u8) {
+        self.metrics.note_reject();
         if let Some(connection) = self.connections.get_mut(&id) {
             let _ = connection.push(&Message::LoginRejected { reason });
             connection.close_after_flush = true;
@@ -669,6 +678,7 @@ impl SeatGateway {
             self.protocol_violation_id(id, "malformed budget exhausted");
             return;
         }
+        self.metrics.note_reject();
         self.cluster
             .reject_malformed(seat_id, epoch, raw_cl, raw_orig, is_cancel, reason);
     }
@@ -749,7 +759,7 @@ impl SeatGateway {
         let Some(id) = self.owners.get(&event.seat_id).copied() else {
             return;
         };
-        let (ready, failed) = {
+        let (ready, failed, reports) = {
             let Some(connection) = self.connections.get_mut(&id) else {
                 return;
             };
@@ -757,25 +767,30 @@ impl SeatGateway {
                 return;
             };
             match session.on_event(&event.borrowed()) {
-                Ok(EventOutcome::Duplicate) => (false, false),
+                Ok(EventOutcome::Duplicate) => (false, false, 0_u64),
                 Ok(EventOutcome::Frame { frame, .. }) => {
+                    let mut reports = 0_u64;
                     if connection.state == ConnState::Live
                         || (connection.state == ConnState::CatchingUp && connection.accepted)
                     {
                         connection.outbound.push(&frame);
                         connection.last_outbound = Instant::now();
+                        reports = 1;
                     }
                     let ready = connection.state == ConnState::CatchingUp
                         && session.last_applied_seq().saturating_add(1)
                             >= connection.catchup_target;
-                    (ready, false)
+                    (ready, false, reports)
                 }
                 Err(error) => {
                     eprintln!("ouch-gateway: seat {} event: {error}", event.seat_id);
-                    (false, true)
+                    (false, true, 0_u64)
                 }
             }
         };
+        for _ in 0..reports {
+            self.metrics.note_report();
+        }
         if failed {
             self.logout_with(id, logout::RESYNC_REQUIRED, unbind_reasons::CLIENT_CLOSED);
             return;
@@ -858,6 +873,7 @@ impl SeatGateway {
                         "ouch-gateway: seat {seat_id} live at seq {}",
                         outcome.first_seq
                     );
+                    self.metrics.note_session_open();
                 }
             }
             Err(error) => {
@@ -883,6 +899,7 @@ impl SeatGateway {
             }
         }
         self.cluster_connected = connected;
+        self.metrics.set_cluster_connected(connected);
         let mut closes = Vec::new();
         let mut acks = Vec::new();
         for (&id, connection) in &mut self.connections {
@@ -935,6 +952,17 @@ impl SeatGateway {
             self.flush(id);
             self.close_if_flushed(id);
         }
+        self.refresh_outbound_metrics();
+    }
+
+    fn refresh_outbound_metrics(&self) {
+        let max = self
+            .connections
+            .values()
+            .map(|connection| u64::try_from(connection.outbound.pending()).unwrap_or(u64::MAX))
+            .max()
+            .unwrap_or(0);
+        self.metrics.set_outbound_bytes(max);
     }
 
     fn flush(&mut self, id: u64) {
@@ -942,6 +970,9 @@ impl SeatGateway {
             return;
         };
         if connection.writing || connection.outbound.pending() == 0 {
+            if connection.writing && connection.outbound.pending() > 0 {
+                self.metrics.note_write_backpressure();
+            }
             return;
         }
         let chunk = connection.outbound.next_chunk().to_vec();
@@ -982,6 +1013,9 @@ impl SeatGateway {
             "ouch-gateway: close connection {id} seat={:?} state={:?} reason={unbind_reason}",
             connection.seat_id, connection.state
         );
+        if connection.accepted {
+            self.metrics.note_session_close();
+        }
         if let Some(seat_id) = connection.seat_id {
             if self.owners.get(&seat_id) == Some(&id) {
                 self.owners.remove(&seat_id);

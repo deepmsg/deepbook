@@ -210,6 +210,7 @@ pub struct SeatGateway {
     config: SeatGatewayConfig,
     event_loop: Box<dyn EventLoop>,
     cluster: SeatClusterEngine,
+    metrics: Arc<GatewayMetrics>,
     connections: HashMap<u64, Connection>,
     owners: HashMap<u16, u64>,
     malformed: HashMap<u16, MalformedBudget>,
@@ -237,12 +238,13 @@ impl SeatGateway {
     /// cannot be reached.
     pub fn new(config: SeatGatewayConfig, metrics: Arc<GatewayMetrics>) -> io::Result<Self> {
         let event_loop = deepbook_io::open(config.backend, config.bind)?;
-        let cluster = SeatClusterEngine::connect_with(config.cluster.clone(), metrics)
+        let cluster = SeatClusterEngine::connect_with(config.cluster.clone(), Arc::clone(&metrics))
             .map_err(|error| io::Error::other(error.to_string()))?;
         Ok(Self {
             config,
             event_loop,
             cluster,
+            metrics,
             connections: HashMap::new(),
             owners: HashMap::new(),
             malformed: HashMap::new(),
@@ -708,7 +710,7 @@ impl SeatGateway {
                 .unbind_seat(bound.seat_id, bound.epoch, unbind_reasons::CLIENT_CLOSED);
             return;
         };
-        let ready = {
+        let (ready, discarded) = {
             let Some(connection) = self.connections.get_mut(&id) else {
                 return;
             };
@@ -719,7 +721,10 @@ impl SeatGateway {
                 Ok(outcome) => {
                     connection.catchup_target = outcome.next_seq;
                     connection.state = ConnState::CatchingUp;
-                    session.last_applied_seq().saturating_add(1) >= outcome.next_seq
+                    (
+                        session.last_applied_seq().saturating_add(1) >= outcome.next_seq,
+                        outcome.discarded_journal,
+                    )
                 }
                 Err(error) => {
                     eprintln!("ouch-gateway: seat {} bound: {error}", bound.seat_id);
@@ -728,6 +733,9 @@ impl SeatGateway {
                 }
             }
         };
+        if discarded {
+            self.metrics.note_seat_journal_discarded();
+        }
         if ready {
             self.finish_catchup(id);
         }

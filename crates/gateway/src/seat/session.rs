@@ -151,6 +151,9 @@ pub struct BoundOutcome {
     pub next_seq: u64,
     /// Whether the cluster generated a resync batch.
     pub resynced: bool,
+    /// Whether a journal from an earlier cluster instance was discarded
+    /// because it was ahead of the bound `next_seq`.
+    pub discarded_journal: bool,
 }
 
 /// The result of one `SeatEvent`.
@@ -259,7 +262,26 @@ impl SeatSession {
                 found: bound.seat_id,
             });
         }
-        let journal = SeatJournal::open_with_sync(&self.config.journal_dir, bound.generation, 64)?;
+        let mut journal =
+            SeatJournal::open_with_sync(&self.config.journal_dir, bound.generation, 64)?;
+        // A journal cannot be ahead of the engine that owns the generation: the
+        // engine has never allocated those sequences. Generations restart at one
+        // with a fresh engine, while the journal directory outlives it (on the
+        // benchmark rigs `/dev/shm` survives `run-cluster.sh down/up`). Adopting
+        // that journal makes every new event a duplicate: no frame reaches the
+        // client and no acknowledgement frees the outbox, which then overflows.
+        let mut discarded = false;
+        if journal.next_seq() > bound.next_seq {
+            eprintln!(
+                "gateway: seat {} generation {} journal next {} is ahead of the bound next {}; discarding the journal",
+                bound.seat_id,
+                bound.generation,
+                journal.next_seq(),
+                bound.next_seq
+            );
+            journal = SeatJournal::reset(&self.config.journal_dir, bound.generation, 64)?;
+            discarded = true;
+        }
         self.last_applied_seq = journal.oldest_seq().map_or_else(
             || bound.replay_from_seq.saturating_sub(1),
             |_| journal.next_seq().saturating_sub(1),
@@ -278,6 +300,7 @@ impl SeatSession {
             replay_from_seq: bound.replay_from_seq,
             next_seq: bound.next_seq,
             resynced: bound.resynced,
+            discarded_journal: discarded,
         })
     }
 
@@ -543,6 +566,43 @@ mod tests {
             session.on_event(&event(3, &payload, false)),
             Err(SeatSessionError::Gap { .. })
         ));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_journal_ahead_of_the_engine_is_discarded() {
+        let directory = directory();
+        let mut previous = SeatSession::new(config(&directory));
+        previous.on_seat_bound(bound()).expect("bind");
+        let payload = event_bytes();
+        for seq in 1..=2 {
+            previous
+                .on_event(&event(seq, &payload, false))
+                .expect("event");
+        }
+
+        // A fresh engine restarts the generation at one; the directory still
+        // holds the previous instance's frames. The bind must start a new
+        // journal rather than adopt a sequence the engine never allocated.
+        let mut session = SeatSession::new(config(&directory));
+        let outcome = session
+            .on_seat_bound(SeatBound {
+                seat_id: 3,
+                epoch: 1,
+                generation: 1,
+                replay_from_seq: 1,
+                next_seq: 1,
+                resynced: false,
+            })
+            .expect("bind over a stale journal");
+        assert_eq!(outcome.next_seq, 1);
+        assert!(outcome.discarded_journal);
+        assert_eq!(session.last_applied_seq(), 0);
+        let outcome = session.on_event(&event(1, &payload, false)).expect("event");
+        let EventOutcome::Frame { seat_seq, .. } = outcome else {
+            panic!("expected a frame");
+        };
+        assert_eq!(seat_seq, 1);
         let _ = fs::remove_dir_all(&directory);
     }
 

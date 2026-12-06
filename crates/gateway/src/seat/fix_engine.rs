@@ -50,6 +50,7 @@ struct SeatRuntime {
 /// The FIX-seat adapter for every configured FIX seat.
 pub struct SeatFixEngine {
     cluster: SeatClusterEngine,
+    metrics: Arc<GatewayMetrics>,
     seats: BTreeMap<u16, SeatRuntime>,
     keys: HashMap<SessionKey, u16>,
     events: VecDeque<(SessionEvent, u64)>,
@@ -94,9 +95,10 @@ impl SeatFixEngine {
                 "the registry has no fix seat".to_owned(),
             ));
         }
-        let cluster = SeatClusterEngine::connect_with(config, metrics)?;
+        let cluster = SeatClusterEngine::connect_with(config, Arc::clone(&metrics))?;
         Ok(Self {
             cluster,
+            metrics,
             seats,
             keys,
             events: VecDeque::new(),
@@ -151,6 +153,9 @@ impl SeatFixEngine {
         else {
             return;
         };
+        if outcome.discarded_journal {
+            self.metrics.note_seat_journal_discarded();
+        }
         eprintln!(
             "fix-gateway: seat {seat_id} bound epoch {} next {}",
             outcome.epoch, outcome.next_seq

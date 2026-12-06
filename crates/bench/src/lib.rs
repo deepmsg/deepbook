@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+mod idle;
 pub mod obs;
 pub mod ouch;
 pub mod pacer;

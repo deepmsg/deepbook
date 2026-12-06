@@ -21,6 +21,7 @@ use deepbook_fix::codec::{MessageBuilder, MsgType, ParsedMessage, tag};
 use deepbook_fix::frame::{FrameDecoder, FrameError};
 use deepbook_fix::message::{ApplicationMessage, decode_application, decode_session};
 
+use crate::idle::Idle;
 use crate::report::Report;
 
 /// The default SendingTime/TransactTime. The bench does not measure the
@@ -140,6 +141,53 @@ struct RunState {
     rejected: u64,
 }
 
+/// Read every complete frame the socket has and hand it to `on_frame`.
+/// Returns the number of frames, which is the progress a polling wait uses.
+fn drain_socket(
+    stream: &mut TcpStream,
+    decoder: &mut FrameDecoder,
+    state: &mut RunState,
+    config: &BenchConfig,
+    read_buffer: &mut [u8],
+) -> Result<usize, ClientError> {
+    let mut frames = 0_usize;
+    loop {
+        match stream.read(read_buffer) {
+            Ok(0) => return Err(ClientError::Closed),
+            Ok(count) => decoder.push(&read_buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ClientError::Io(error)),
+        }
+        while let Some(frame) = decoder.next_frame() {
+            let frame = frame.map_err(frame_error)?;
+            on_frame(&frame, state, config)?;
+            frames += 1;
+        }
+    }
+    Ok(frames)
+}
+
+/// Poll the socket until `deadline`, idling only when a pass read nothing.
+fn poll_until(
+    deadline: Instant,
+    stream: &mut TcpStream,
+    decoder: &mut FrameDecoder,
+    state: &mut RunState,
+    config: &BenchConfig,
+    read_buffer: &mut [u8],
+    idle: Idle,
+) -> Result<(), ClientError> {
+    loop {
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        if drain_socket(stream, decoder, state, config, read_buffer)? == 0 {
+            idle.idle();
+        }
+    }
+}
+
 /// Connect, log on, drive `samples` orders and return the client-side RTT.
 ///
 /// # Errors
@@ -185,22 +233,17 @@ pub fn run(config: &BenchConfig) -> Result<Report, ClientError> {
     let mut read_buffer = [0_u8; 64 * 1024];
     let mut sent = 0_u64;
     let mut drain_until: Option<Instant> = None;
+    let idle = Idle::from_env();
 
     loop {
         // Every complete report the socket has.
-        loop {
-            match stream.read(&mut read_buffer) {
-                Ok(0) => return Err(ClientError::Closed),
-                Ok(count) => decoder.push(&read_buffer[..count]),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(ClientError::Io(error)),
-            }
-            while let Some(frame) = decoder.next_frame() {
-                let frame = frame.map_err(frame_error)?;
-                on_frame(&frame, &mut state, config)?;
-            }
-        }
+        let _ = drain_socket(
+            &mut stream,
+            &mut decoder,
+            &mut state,
+            config,
+            &mut read_buffer,
+        )?;
 
         // Every order whose absolute deadline has passed.
         if sent < total {
@@ -257,8 +300,19 @@ pub fn run(config: &BenchConfig) -> Result<Report, ClientError> {
         if interval.is_some() {
             let now = Instant::now();
             if next_due > now {
-                let wait = (next_due - now).min(Duration::from_micros(50));
-                std::thread::sleep(wait);
+                // Poll the socket while waiting for the next send slot, the
+                // way the Aeron benchmark rig does: the RTT is taken when the
+                // report is decoded, so sleeping the wait leaves it in the
+                // socket until the next wake.
+                poll_until(
+                    next_due,
+                    &mut stream,
+                    &mut decoder,
+                    &mut state,
+                    config,
+                    &mut read_buffer,
+                    idle,
+                )?;
             }
         }
     }

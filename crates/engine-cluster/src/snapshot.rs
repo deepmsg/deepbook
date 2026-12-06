@@ -55,8 +55,8 @@ mod tests {
     use super::*;
     use deepbook_engine_core::ids::ClientOrderId;
     use deepbook_engine_core::{
-        BookSnapshot, Engine, EngineConfig, LevelSnapshot, NewOrder, OrdType, OrderSlotSnapshot,
-        RiskConfig, Seen, SeenEntry, SeenState, TimeInForce,
+        BookSnapshot, DEFAULT_MIGRATE_BUCKETS, Engine, EngineConfig, LevelSnapshot, NewOrder,
+        OrdType, OrderSlotSnapshot, RiskConfig, Seen, SeenEntry, SeenState, TimeInForce,
     };
     use deepbook_engine_core::{CancelOrder, Command, ReplaceOrder};
     use deepbook_types::{AccountId, LogPos, OrderState, Price, Qty, Side};
@@ -66,6 +66,7 @@ mod tests {
             symbol: 1,
             max_orders: 64,
             recent_order_window: 64,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             risk: RiskConfig::disabled(),
         }
     }

@@ -236,6 +236,11 @@ struct Connection {
     filled_qty: u64,
     sent: u64,
     window_sent: u64,
+    /// Measured orders that have completed. Warmup completions do not count,
+    /// so `window_sent - window_completed` is the measured outstanding.
+    window_completed: u64,
+    /// The continuous high-water mark of `window_sent - window_completed`.
+    window_peak_inflight: u64,
     measured_first: Option<Instant>,
     measured_last: Option<Instant>,
     last_report: Option<Instant>,
@@ -292,6 +297,8 @@ impl Connection {
             filled_qty: 0,
             sent: 0,
             window_sent: 0,
+            window_completed: 0,
+            window_peak_inflight: 0,
             measured_first: None,
             measured_last: None,
             last_report: None,
@@ -327,6 +334,8 @@ impl Connection {
         );
         if measured {
             self.window_sent = self.window_sent.saturating_add(1);
+            let outstanding = self.window_sent.saturating_sub(self.window_completed);
+            self.window_peak_inflight = self.window_peak_inflight.max(outstanding);
             self.measured_first.get_or_insert(now);
             self.measured_last = Some(now);
         }
@@ -408,6 +417,7 @@ impl Connection {
                     .map_or(inflight.ordinal, |last| last.max(inflight.ordinal)),
             );
             if inflight.measured {
+                self.window_completed = self.window_completed.saturating_add(1);
                 self.samples.push(
                     u64::try_from(now.saturating_duration_since(inflight.queued_at).as_nanos())
                         .unwrap_or(u64::MAX),
@@ -464,6 +474,7 @@ impl Connection {
             late_orders: 0,
             max_lateness_ns: 0,
             window_sent: self.window_sent,
+            window_peak_inflight: self.window_peak_inflight,
             window_elapsed,
         }
     }
@@ -625,6 +636,7 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
     let mut measured_first: Option<Instant> = None;
     let mut measured_last: Option<Instant> = None;
     let mut window_sent = 0_u64;
+    let mut window_peak_inflight = 0_u64;
     let mut late_orders = 0_u64;
     let mut max_lateness_ns = 0_u64;
 
@@ -663,6 +675,18 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
             global_ordinal = global_ordinal.saturating_add(1);
             sent = sent.saturating_add(1);
         }
+
+        // The measured outstanding can only rise on a send, so the burst's
+        // end is where the aggregate high-water mark can move.
+        let window_inflight: u64 = connections
+            .iter()
+            .map(|connection| {
+                connection
+                    .window_sent
+                    .saturating_sub(connection.window_completed)
+            })
+            .sum();
+        window_peak_inflight = window_peak_inflight.max(window_inflight);
 
         for connection in &mut connections {
             if !connection.closed {
@@ -781,6 +805,7 @@ pub fn run(config: &OuchBenchConfig) -> Result<OuchReport, OuchError> {
         late_orders,
         max_lateness_ns,
         window_sent,
+        window_peak_inflight,
         window_elapsed,
     };
     Ok(OuchReport {

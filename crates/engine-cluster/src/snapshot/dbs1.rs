@@ -421,8 +421,8 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
     use deepbook_engine_core::{
-        CancelOrder, Command, Engine, EngineConfig, NewOrder, OrdType, ReplaceOrder, RiskConfig,
-        TimeInForce,
+        CancelOrder, Command, DEFAULT_MIGRATE_BUCKETS, Engine, EngineConfig, NewOrder, OrdType,
+        ReplaceOrder, RiskConfig, TimeInForce,
     };
     use deepbook_types::{AccountId, LogPos, Price, Qty};
 
@@ -431,6 +431,7 @@ mod tests {
             symbol: 1,
             max_orders: 64,
             recent_order_window: 64,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             risk: RiskConfig::disabled(),
         }
     }

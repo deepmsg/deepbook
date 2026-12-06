@@ -9,8 +9,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use deepbook_engine_core::{
-    CancelOrder, ClientOrderId, Command, Engine, EngineConfig, Event, EventSink, NewOrder, OrdType,
-    RiskConfig, TimeInForce,
+    CancelOrder, ClientOrderId, Command, DEFAULT_MIGRATE_BUCKETS, Engine, EngineConfig, Event,
+    EventSink, NewOrder, OrdType, RiskConfig, TimeInForce,
 };
 use deepbook_types::{AccountId, Price, Qty, Side};
 
@@ -105,6 +105,7 @@ fn matching_and_canceling_do_not_allocate_after_warmup() {
         symbol: 1,
         max_orders: 20_000,
         recent_order_window: 20_000,
+        migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
         risk: RiskConfig::disabled(),
     });
     let mut sink = NullSink;
@@ -166,6 +167,7 @@ fn a_first_order_at_a_brand_new_level_does_not_allocate() {
         symbol: 1,
         max_orders: 1_024,
         recent_order_window: 100_000,
+        migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
         risk: RiskConfig::disabled(),
     });
     let mut sink = NullSink;
@@ -221,6 +223,7 @@ fn a_power_of_two_window_rolls_over_without_allocating() {
         symbol: 1,
         max_orders: 30_000,
         recent_order_window: 1_024,
+        migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
         risk: RiskConfig::disabled(),
     });
     let mut sink = NullSink;

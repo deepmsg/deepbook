@@ -201,7 +201,8 @@ _engine_args() {
         "-Ddeepbook.marketdata.enabled=false" \
         "-Ddeepbook.engine.symbol=${engine_symbol:-1}" \
         "-Ddeepbook.engine.max-orders=${engine_max_orders:-1048576}" \
-        "-Ddeepbook.engine.recent-window=${engine_recent_window:-1000000}"
+        "-Ddeepbook.engine.recent-window=${engine_recent_window:-1000000}" \
+        "-Ddeepbook.engine.migrate-buckets=${engine_migrate_buckets:-8}"
 }
 
 # A core that does not exist fails inside `taskset`, whose message lands in a

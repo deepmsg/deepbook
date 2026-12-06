@@ -1723,7 +1723,9 @@ mod tests {
     use super::*;
     use deepbook_engine_core::ClientOrderId;
     use deepbook_engine_core::wire::{decode_event, encode_command, encode_event};
-    use deepbook_engine_core::{Command, NewOrder, OrdType, RiskConfig, TimeInForce};
+    use deepbook_engine_core::{
+        Command, DEFAULT_MIGRATE_BUCKETS, NewOrder, OrdType, RiskConfig, TimeInForce,
+    };
     use deepbook_types::{AccountId, Price, Qty, Side};
 
     fn config() -> EngineConfig {
@@ -1731,6 +1733,7 @@ mod tests {
             symbol: 1,
             max_orders: 64,
             recent_order_window: 64,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             risk: RiskConfig::disabled(),
         }
     }

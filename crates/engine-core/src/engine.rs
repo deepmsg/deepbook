@@ -18,7 +18,9 @@ use crate::event::{
     BookUpdateEvent, CancelRejectEvent, Event, EventHeader, EventSeq, EventSink, ExecType,
     ExecutionReportEvent, SnapshotEvent, TradeEvent,
 };
-use crate::ids::{ClientOrderId, EMPTY_SLOT, IdMap, MAX_SLOTS, Seen, SeenState};
+use crate::ids::{
+    ClientOrderId, DEFAULT_MIGRATE_BUCKETS, EMPTY_SLOT, IdMap, MAX_SLOTS, Seen, SeenState,
+};
 use crate::risk::{RiskConfig, SelfTradePrevention};
 use crate::snapshot::{EngineSnapshot, SnapshotError};
 
@@ -31,6 +33,10 @@ pub struct EngineConfig {
     pub max_orders: usize,
     /// How many `(account, ClOrdID)` pairs the idempotency window keeps.
     pub recent_order_window: usize,
+    /// How many old-table buckets one insert drains while the idempotency
+    /// window rebuilds. `deepbook.engine.migrate-buckets`; clamped to
+    /// `1..=MAX_MIGRATE_BUCKETS` by [`IdMap`].
+    pub migrate_buckets: usize,
     /// Pre-trade limits.
     pub risk: RiskConfig,
 }
@@ -41,6 +47,7 @@ impl Default for EngineConfig {
             symbol: 1,
             max_orders: 1 << 20,
             recent_order_window: 100_000,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             risk: RiskConfig::disabled(),
         }
     }
@@ -132,7 +139,7 @@ impl Engine {
         let capacity = config.max_orders.clamp(1, MAX_SLOTS);
         Self {
             book: Book::new(config.symbol, capacity),
-            ids: IdMap::new(config.recent_order_window),
+            ids: IdMap::new(config.recent_order_window, config.migrate_buckets),
             open_orders: HashMap::new(),
             kill_all: false,
             killed_accounts: HashSet::new(),
@@ -205,7 +212,11 @@ impl Engine {
         }
         let capacity = config.max_orders.clamp(1, MAX_SLOTS);
         let book = Book::restore(&snapshot.book, capacity, config.symbol)?;
-        let ids = IdMap::restore(&snapshot.seen, config.recent_order_window)?;
+        let ids = IdMap::restore(
+            &snapshot.seen,
+            config.recent_order_window,
+            config.migrate_buckets,
+        )?;
         Ok(Self {
             config,
             book,
@@ -1250,6 +1261,7 @@ mod tests {
             symbol: 1,
             max_orders: 1_024,
             recent_order_window: 1_024,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             risk: RiskConfig::disabled(),
         }
     }
@@ -1586,6 +1598,7 @@ mod tests {
         let mut config = EngineConfig {
             max_orders: 1_024,
             recent_order_window: 1_024,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             ..EngineConfig::default()
         };
         config.risk.self_trade = SelfTradePrevention::CancelResting;
@@ -1629,6 +1642,7 @@ mod tests {
         let mut config = EngineConfig {
             max_orders: 1_024,
             recent_order_window: 1_024,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             ..EngineConfig::default()
         };
         config.risk.self_trade = SelfTradePrevention::RejectTaker;
@@ -1793,6 +1807,7 @@ mod tests {
         let mut config = EngineConfig {
             max_orders: 1_024,
             recent_order_window: 1_024,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             ..EngineConfig::default()
         };
         config.risk.max_order_qty = 5;
@@ -2043,6 +2058,7 @@ mod tests {
         let mut config = EngineConfig {
             max_orders: 1_024,
             recent_order_window: 1_024,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             ..EngineConfig::default()
         };
         config.risk.max_notional = 1_000;
@@ -2064,6 +2080,7 @@ mod tests {
         let mut config = EngineConfig {
             max_orders: 1_024,
             recent_order_window: 1_024,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             ..EngineConfig::default()
         };
         config.risk.reference_price = Some(100);
@@ -2086,6 +2103,7 @@ mod tests {
         let mut config = EngineConfig {
             max_orders: 1_024,
             recent_order_window: 1_024,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             ..EngineConfig::default()
         };
         config.risk.reference_price = Some(100);
@@ -2108,6 +2126,7 @@ mod tests {
         let mut config = EngineConfig {
             max_orders: 1_024,
             recent_order_window: 1_024,
+            migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
             ..EngineConfig::default()
         };
         config.risk.max_open_orders_per_account = 1;

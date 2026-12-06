@@ -31,6 +31,10 @@ pub struct Report {
     pub max_lateness_ns: u64,
     /// Orders queued inside the measured window.
     pub window_sent: u64,
+    /// The largest number of measured orders outstanding at once (warmup
+    /// excluded). A one-second series samples unanswered orders; this is the
+    /// continuous high-water mark, so a spike between samples still shows.
+    pub window_peak_inflight: u64,
     /// Wall time from the first measured send to the last measured send.
     /// Unlike `elapsed`, this excludes the drain.
     pub window_elapsed: Duration,
@@ -145,14 +149,15 @@ impl Report {
             self.rate_per_second()
         ));
         out.push_str(&format!(
-            "fills={} filled_qty={} late={} max_lateness={:.1}us window={} orders {:.3}s {:.0}/s\n",
+            "fills={} filled_qty={} late={} max_lateness={:.1}us window={} orders {:.3}s {:.0}/s peak={}\n",
             self.fills,
             self.filled_qty,
             self.late_orders,
             self.max_lateness_ns as f64 / 1_000.0,
             self.window_sent,
             self.window_elapsed.as_secs_f64(),
-            self.window_rate_per_second()
+            self.window_rate_per_second(),
+            self.window_peak_inflight
         ));
         if summary.count == 0 {
             out.push_str("no RTT samples\n");
@@ -189,6 +194,10 @@ impl Report {
             ("deepbook_bench_fills", self.fills),
             ("deepbook_bench_filled_qty", self.filled_qty),
             ("deepbook_bench_late_orders", self.late_orders),
+            (
+                "deepbook_bench_window_peak_inflight",
+                self.window_peak_inflight,
+            ),
             ("deepbook_bench_timestamp_seconds", timestamp_seconds),
         ] {
             out.push_str(&format!("{name} {value}\n"));
@@ -223,7 +232,8 @@ impl Report {
         format!(
             "{{\"sent\":{},\"completed\":{},\"rejected\":{},\"unanswered\":{},\
              \"fills\":{},\"filled_qty\":{},\"late_orders\":{},\"max_lateness_ns\":{},\
-             \"window_sent\":{},\"window_ms\":{},\"window_rate_per_s\":{:.3},\
+             \"window_sent\":{},\"window_peak_inflight\":{},\"window_ms\":{},\
+             \"window_rate_per_s\":{:.3},\
              \"elapsed_ms\":{},\"rate_per_s\":{:.3},\
              \"rtt_ns\":{{\"count\":{},\"min\":{},\"mean\":{},\"p50\":{},\
              \"p90\":{},\"p99\":{},\"p999\":{},\"max\":{},\
@@ -237,6 +247,7 @@ impl Report {
             self.late_orders,
             self.max_lateness_ns,
             self.window_sent,
+            self.window_peak_inflight,
             self.window_elapsed.as_millis(),
             self.window_rate_per_second(),
             self.elapsed.as_millis(),
@@ -282,6 +293,7 @@ mod tests {
             late_orders: 0,
             max_lateness_ns: 0,
             window_sent: samples.len() as u64,
+            window_peak_inflight: 0,
             window_elapsed: Duration::from_secs(1),
         }
     }
@@ -318,6 +330,7 @@ mod tests {
         let json = report(&[1_000, 2_000, 3_000]).to_json();
         assert!(json.contains("\"p50\":2000"));
         assert!(json.contains("\"unanswered\":0"));
+        assert!(json.contains("\"window_peak_inflight\":0"));
         assert!(json.contains("\"count\":3"));
         assert!(json.contains("\"truncated_mean\":"));
     }

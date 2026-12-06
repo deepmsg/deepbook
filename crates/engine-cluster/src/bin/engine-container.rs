@@ -332,6 +332,7 @@ fn market_data_config(properties: &Properties, driver_dir: &Path) -> Result<Deep
 mod tests {
     use super::*;
     use deepbook_engine_cluster::config::parse_self_trade;
+    use deepbook_engine_core::DEFAULT_MIGRATE_BUCKETS;
 
     fn properties(pairs: &[(&str, &str)]) -> Properties {
         let mut properties = Properties::new();
@@ -349,6 +350,7 @@ mod tests {
         assert_eq!(1, config.symbol);
         assert_eq!(65_536, config.max_orders);
         assert_eq!(100_000, config.recent_order_window);
+        assert_eq!(DEFAULT_MIGRATE_BUCKETS, config.migrate_buckets);
         assert_eq!(Qty::MAX, config.risk.max_order_qty);
         assert_eq!(i128::MAX, config.risk.max_notional);
         assert_eq!(None, config.risk.price_band_ticks);
@@ -359,11 +361,21 @@ mod tests {
     }
 
     #[test]
+    fn an_out_of_range_migration_step_is_refused() {
+        for value in ["0", "513"] {
+            let error = engine_config(&properties(&[("deepbook.engine.migrate-buckets", value)]))
+                .expect_err("out of range");
+            assert!(error.contains("migrate-buckets"), "error was {error}");
+        }
+    }
+
+    #[test]
     fn every_risk_setting_is_read() {
         let config = engine_config(&properties(&[
             ("deepbook.engine.symbol", "3"),
             ("deepbook.engine.max-orders", "128"),
             ("deepbook.engine.recent-window", "256"),
+            ("deepbook.engine.migrate-buckets", "4"),
             ("deepbook.risk.max-order-qty", "500"),
             ("deepbook.risk.max-notional", "1000000"),
             ("deepbook.risk.price-band-ticks", "25"),
@@ -376,6 +388,7 @@ mod tests {
         assert_eq!(3, config.symbol);
         assert_eq!(128, config.max_orders);
         assert_eq!(256, config.recent_order_window);
+        assert_eq!(4, config.migrate_buckets);
         assert_eq!(500, config.risk.max_order_qty);
         assert_eq!(1_000_000, config.risk.max_notional);
         assert_eq!(Some(25), config.risk.price_band_ticks);

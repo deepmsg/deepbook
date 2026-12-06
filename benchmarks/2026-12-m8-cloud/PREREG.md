@@ -72,4 +72,24 @@ after the run.
   `f01fa7ca41176b05a57a48a3503fc3be33d54ddd4fefd511efb70147bb92adcf`,
   `fix-gateway` sha256
   `738d8e6b9f78e28b8048b2ffbe1306a8ff8213c606a6aa707f0f9b078b42d3b9`.
+- 2026-12-06 15:43 CST: the first P1 discovery (`20261206-1535-m8`) is
+  discarded. `ouch-bench` slept the whole pacer interval and sampled the RTT
+  when the report was decoded in `drain()`, so at the 5k/10k cells (625 and
+  1250 sends per second per connection) the read wait dominated p50 and p99
+  (1,555 and 755 us), and the knee rule would have fired at 5,000. The wait is
+  now sliced at 50 us, matching `fix-bench` (`crates/bench/src/client.rs`);
+  `ouch-bench` sha256
+  `22c99c3429e727fb48ef30909c17df29d74c31214dafeb4618496d255ccf4817`.
+  P1 was re-run as `20261206-1543-m8`; the gates and the rate-selection rule
+  are unchanged.
+- 2026-12-06 15:48 CST: the P1 re-run `20261206-1543-m8` aborted in its first
+  cell on a harness race, not a bench failure: the worker writes its JSON and
+  exits, and `bench.sh` checked the file's size and the process's liveness
+  separately, so a worker that finished between the two checks was reported as
+  "exited without writing". All four workers had written their JSONs. The wait
+  now re-checks the file for up to two seconds after the process disappears.
+  That cell's data was not collected; P1 was re-run as `20261206-1548-m8`. A
+  probe with the sliced waiting measured p50 1,126 us at 200 orders/s (a 5 ms
+  interval, which the old wait would have put into the sample) and p50 300 us
+  at 5,000 orders/s on one seat.
 

@@ -97,6 +97,14 @@ for w in 0 1 2 3; do
     while [ "$SECONDS" -lt "$deadline" ]; do
         if cb_ssh "$CLIENT" "test -s '$json'" 2>/dev/null; then break; fi
         if ! cb_ssh "$CLIENT" "test -s '$CDIR/bench-w$w.pid' && kill -0 \$(cat '$CDIR/bench-w$w.pid')" 2>/dev/null; then
+            # The worker writes its JSON and then exits; the emptiness and the
+            # liveness check are not atomic, so a worker that finished between
+            # them must not be reported as a failure. Give the file two
+            # seconds to appear before believing the process died first.
+            for _ in $(seq 1 10); do
+                if cb_ssh "$CLIENT" "test -s '$json'" 2>/dev/null; then break 2; fi
+                sleep 0.2
+            done
             cb_ssh "$CLIENT" "tail -20 '$CDIR/bench-w$w.log'" >&2 || true
             cb_die "bench worker $w exited without writing $json"
         fi

@@ -73,10 +73,12 @@ and a **price band with a three-level radix-64 bitmap** (ADR 0011): each side
 is a contiguous `Box<[PriceLevel]>` over a 262,144-tick band (4 MiB per side)
 plus `l0`/`l1`/`l2` words, so the best price is three `tzcnt`/`lzcnt`s and
 opening a new level is an array write and a bit set. The duplicate-`ClOrdID`
-window's table rebuilds once live entries plus eviction tombstones reach 7/8
-of its slots, and its hash ends in a murmur-style mix: a long run of unique
-ids used to degrade from microseconds to minutes per command when the window
-rolled; one million commands now take 0.44–0.66 s. An order priced outside
+window is a fixed-capacity open-addressed table at half load, with keys and
+remembered state in parallel arrays so a probe touches only the keys; eviction
+closes the probe chain with backward-shift deletion, so it has no tombstones
+and never rebuilds, and its hash ends in a murmur-style mix: a long run of
+unique ids used to degrade from microseconds to minutes per command when the
+window rolled. An order priced outside
 the band still rests, in a cold `BTreeMap` (`outlier_inserts` counts the one
 allocating path). When the last trade comes within 16,384 ticks of an edge,
 or leaves the band, the base moves once, aligned to 65,536 ticks, and is

@@ -464,8 +464,7 @@ fn as_i64(seq: u64) -> i64 {
 mod tests {
     use super::*;
     use deepbook_engine_core::{
-        Command, DEFAULT_MIGRATE_BUCKETS, NewOrder, OrdType, RiskConfig, TimeInForce,
-        encode_command,
+        Command, NewOrder, OrdType, RiskConfig, TimeInForce, encode_command,
     };
     use deepbook_types::Qty;
 
@@ -475,7 +474,6 @@ mod tests {
                 symbol: 1,
                 max_orders: 64,
                 recent_order_window: 64,
-                migrate_buckets: DEFAULT_MIGRATE_BUCKETS,
                 risk: RiskConfig::disabled(),
             },
             16,

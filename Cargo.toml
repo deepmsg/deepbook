@@ -26,17 +26,17 @@ repository = "https://github.com/deepmsg/deepbook"
 
 [workspace.dependencies]
 # deepmsg is pinned by revision; see docs/deps.md. Never use a branch here.
-deepmsg-client = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-codec = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-codec-cluster = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-core = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-cnc = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-cluster-client = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-cluster-common = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-cluster-service = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-driver = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-log = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
-deepmsg-archive = { git = "https://github.com/deepmsg/deepmsg", rev = "98f4ed0" }
+deepmsg-client = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-codec = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-codec-cluster = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-core = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-cnc = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-cluster-client = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-cluster-common = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-cluster-service = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-driver = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-log = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
+deepmsg-archive = { git = "https://github.com/deepmsg/deepmsg", rev = "324b379" }
 
 # The M8 sink's destination and checkpoint.
 questdb-rs = { version = "7.3", default-features = false, features = ["sync-sender-http", "ring-crypto", "tls-native-certs"] }

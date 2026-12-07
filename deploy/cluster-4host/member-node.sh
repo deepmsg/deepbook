@@ -138,6 +138,12 @@ _driver_args() {
     if [ -n "${image_liveness:-}" ]; then
         printf '%s\n' "-Daeron.image.liveness.timeout=$image_liveness"
     fi
+    # The driver's timer interval. The image state machine (an image going
+    # quiet → draining → lingering → done) runs on this tick, so it is the
+    # granularity of a failover's socket release. Empty keeps the 1 s default.
+    if [ -n "${driver_timer_interval:-}" ]; then
+        printf '%s\n' "-Daeron.timer.interval=$driver_timer_interval"
+    fi
     # The archive half's own timers and the driver's client liveness. They are
     # read by the archive process and the driver respectively; each ignores the
     # other's, as they already ignore the -Daeron.archive.* args they do not

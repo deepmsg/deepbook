@@ -158,6 +158,7 @@ _member_properties() { # <member> <file>
         echo "container_cpu=$CLUSTER_CONTAINER_CPU"
         echo "heartbeat_timeout=$CLUSTER_HEARTBEAT"
         echo "image_liveness=${CLUSTER_IMAGE_LIVENESS:-}"
+        echo "driver_timer_interval=${CLUSTER_DRIVER_TIMER_INTERVAL:-}"
         echo "election_timeout=$CLUSTER_ELECTION_TIMEOUT"
         # The consensus and archive timers the fast-failover cells set. Empty
         # keeps the build's default; `member-node.sh` passes a value only when

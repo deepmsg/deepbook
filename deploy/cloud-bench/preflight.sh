@@ -47,7 +47,7 @@ done
 cb_ssh "$(cb_client_host)" "mkdir -p '$CLUSTER_RUN_ROOT'"
 cb_assert_free_gb "$(cb_client_host)" "$CLUSTER_RUN_ROOT" 80
 cb_ssh "$(cb_jump_host)" "mkdir -p '$CLUSTER_QUESTDB_DATA'"
-cb_assert_free_gb "$(cb_jump_host)" "$CLUSTER_QUESTDB_DATA" 250
+cb_assert_free_gb "$(cb_jump_host)" "$CLUSTER_QUESTDB_DATA" "${CLUSTER_JUMP_DISK_MIN_GB:-250}"
 
 cb_note "/dev/shm and driver room"
 for target in "$(cb_member_host 0)" "$(cb_member_host 1)" "$(cb_member_host 2)" "$(cb_client_host)"; do

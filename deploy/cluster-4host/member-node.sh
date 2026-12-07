@@ -201,6 +201,7 @@ _engine_args() {
         "-Ddeepbook.marketdata.enabled=false" \
         "-Ddeepbook.engine.symbol=${engine_symbol:-1}" \
         "-Ddeepbook.engine.max-orders=${engine_max_orders:-1048576}" \
+        "-Ddeepbook.risk.max-open-orders=${engine_max_open_orders:-4096}" \
         "-Ddeepbook.engine.recent-window=${engine_recent_window:-1000000}"
 }
 

@@ -43,10 +43,16 @@ pub struct GatewayMetrics {
     write_backpressure_total: AtomicU64,
     /// Commands waiting for the cluster.
     pending_commands: AtomicU64,
-    /// Entries in the gateway's local order projection.
+    /// Entries in the gateway's local order projection. The OUCH path has no
+    /// local projection, so it stays 0 there; `pending_commands` carries the
+    /// cluster queue depth for both protocols.
     cluster_orders_len: AtomicU64,
     /// Seat journals discarded because they were ahead of the cluster's bind.
     seat_journal_discarded_total: AtomicU64,
+    /// Seat commands the gateway refused because the cluster ingress queue
+    /// was full. A refused command is answered with a sequenced
+    /// `OrderRejected`; it is never dropped silently.
+    ingress_full_total: AtomicU64,
 }
 
 impl GatewayMetrics {
@@ -146,6 +152,12 @@ impl GatewayMetrics {
         self.cluster_orders_len.load(Ordering::Relaxed)
     }
 
+    /// Commands refused because the cluster ingress queue was full.
+    #[must_use]
+    pub fn ingress_full_total(&self) -> u64 {
+        self.ingress_full_total.load(Ordering::Relaxed)
+    }
+
     /// Seat journals discarded because they were ahead of the cluster's bind.
     #[must_use]
     pub fn seat_journal_discarded_total(&self) -> u64 {
@@ -185,6 +197,12 @@ impl GatewayMetrics {
     pub(crate) fn note_seat_journal_discarded(&self) {
         self.seat_journal_discarded_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A command the gateway refused because the cluster ingress queue was
+    /// full, and a control frame dropped for the same reason.
+    pub(crate) fn note_ingress_full(&self) {
+        self.ingress_full_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn note_fix_bytes(&self, bytes: usize) {
@@ -325,6 +343,11 @@ pub fn prometheus(metrics: &GatewayMetrics) -> String {
         "deepbook_gateway_seat_journal_discarded_total",
         metrics.seat_journal_discarded_total(),
     );
+    push_counter(
+        &mut out,
+        "deepbook_gateway_ingress_full_total",
+        metrics.ingress_full_total(),
+    );
     out
 }
 
@@ -372,6 +395,7 @@ mod tests {
         metrics.set_pending_commands(7);
         metrics.set_cluster_orders_len(9);
         metrics.note_seat_journal_discarded();
+        metrics.note_ingress_full();
 
         let page = prometheus(&metrics);
         assert!(page.contains("deepbook_gateway_sessions 1"), "{page}");
@@ -420,6 +444,10 @@ mod tests {
         );
         assert!(
             page.contains("deepbook_gateway_seat_journal_discarded_total 1"),
+            "{page}"
+        );
+        assert!(
+            page.contains("deepbook_gateway_ingress_full_total 1"),
             "{page}"
         );
     }

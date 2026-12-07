@@ -1011,6 +1011,16 @@ impl SeatClusterEngine {
         self.commands.len().saturating_add(self.control.len())
     }
 
+    /// Whether the ingress queue can take another seat command now.
+    ///
+    /// A caller that gets `false` must answer the client itself (a sequenced
+    /// `OrderRejected`); [`Self::queue_ingress`] would otherwise drop the
+    /// command, which is a lost order the client never learns about.
+    #[must_use]
+    pub fn has_capacity(&self) -> bool {
+        self.commands.len() < MAX_PENDING_COMMANDS
+    }
+
     /// Bind a seat; the call is queued like every other ingress.
     pub fn bind(&mut self, seat_id: u16, account_id: u32, last_journal_seq: u64) {
         self.rebind.insert(seat_id, (account_id, last_journal_seq));
@@ -1103,6 +1113,7 @@ impl SeatClusterEngine {
         match message {
             Ok(payload) => {
                 if self.commands.len() >= MAX_PENDING_COMMANDS {
+                    self.metrics.note_ingress_full();
                     eprintln!("ouch-gateway: cluster ingress queue is full; dropping an envelope");
                 } else {
                     self.commands.push_back(payload);
@@ -1119,6 +1130,7 @@ impl SeatClusterEngine {
         match message {
             Ok(payload) => {
                 if self.control.len() >= MAX_PENDING_COMMANDS {
+                    self.metrics.note_ingress_full();
                     eprintln!("ouch-gateway: cluster control queue is full; dropping a frame");
                 } else {
                     self.control.push_back(payload);

@@ -159,6 +159,18 @@ _member_properties() { # <member> <file>
         echo "heartbeat_timeout=$CLUSTER_HEARTBEAT"
         echo "image_liveness=${CLUSTER_IMAGE_LIVENESS:-}"
         echo "election_timeout=$CLUSTER_ELECTION_TIMEOUT"
+        # The consensus and archive timers the fast-failover cells set. Empty
+        # keeps the build's default; `member-node.sh` passes a value only when
+        # one is here, so a campaign that names none sees the defaults.
+        echo "leader_heartbeat_interval=${CLUSTER_LEADER_HEARTBEAT_INTERVAL:-}"
+        echo "election_status_interval=${CLUSTER_ELECTION_STATUS_INTERVAL:-}"
+        echo "session_timeout=${CLUSTER_SESSION_TIMEOUT:-}"
+        echo "termination_timeout=${CLUSTER_TERMINATION_TIMEOUT:-}"
+        echo "startup_canvass_timeout=${CLUSTER_STARTUP_CANVASS_TIMEOUT:-}"
+        echo "archive_message_timeout=${CLUSTER_ARCHIVE_MESSAGE_TIMEOUT:-}"
+        echo "archive_retry_attempts=${CLUSTER_ARCHIVE_RETRY_ATTEMPTS:-}"
+        echo "archive_connect_timeout=${CLUSTER_ARCHIVE_CONNECT_TIMEOUT:-}"
+        echo "client_liveness_timeout=${CLUSTER_CLIENT_LIVENESS_TIMEOUT:-}"
         echo "appointed_leader=${CLUSTER_APPOINTED_LEADER:-}"
         echo "engine_symbol=$CLUSTER_ENGINE_SYMBOL"
         echo "engine_max_orders=$CLUSTER_ENGINE_MAX_ORDERS"

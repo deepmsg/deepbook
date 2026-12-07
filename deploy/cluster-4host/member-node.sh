@@ -138,6 +138,23 @@ _driver_args() {
     if [ -n "${image_liveness:-}" ]; then
         printf '%s\n' "-Daeron.image.liveness.timeout=$image_liveness"
     fi
+    # The archive half's own timers and the driver's client liveness. They are
+    # read by the archive process and the driver respectively; each ignores the
+    # other's, as they already ignore the -Daeron.archive.* args they do not
+    # use. The cluster node's archive **client** gets the two message ones from
+    # `_cluster_args` instead — they are the context it is built with.
+    if [ -n "${archive_message_timeout:-}" ]; then
+        printf '%s\n' "-Daeron.archive.message.timeout=$archive_message_timeout"
+    fi
+    if [ -n "${archive_retry_attempts:-}" ]; then
+        printf '%s\n' "-Daeron.archive.message.retry.attempts=$archive_retry_attempts"
+    fi
+    if [ -n "${archive_connect_timeout:-}" ]; then
+        printf '%s\n' "-Daeron.archive.connect.timeout=$archive_connect_timeout"
+    fi
+    if [ -n "${client_liveness_timeout:-}" ]; then
+        printf '%s\n' "-Daeron.client.liveness.timeout=$client_liveness_timeout"
+    fi
 
     # The cluster's DPDK media. The driver owns the data port; the client
     # (gateway, bench) stays on the kernel. The member's own address is not a
@@ -180,6 +197,13 @@ _cluster_args() {
         "-Daeron.cluster.replication.channel=aeron:udp?endpoint=$host:0" \
         "-Daeron.cluster.leader.heartbeat.timeout=${heartbeat_timeout:-2s}" \
         "-Daeron.cluster.election.timeout=${election_timeout:-250ms}" \
+        ${leader_heartbeat_interval:+"-Daeron.cluster.leader.heartbeat.interval=$leader_heartbeat_interval"} \
+        ${election_status_interval:+"-Daeron.cluster.election.status.interval=$election_status_interval"} \
+        ${session_timeout:+"-Daeron.cluster.session.timeout=$session_timeout"} \
+        ${termination_timeout:+"-Daeron.cluster.termination.timeout=$termination_timeout"} \
+        ${startup_canvass_timeout:+"-Daeron.cluster.startup.canvass.timeout=$startup_canvass_timeout"} \
+        ${archive_message_timeout:+"-Daeron.archive.message.timeout=$archive_message_timeout"} \
+        ${archive_retry_attempts:+"-Daeron.archive.message.retry.attempts=$archive_retry_attempts"} \
         ${appointed_leader:+"-Daeron.cluster.appointed.leader.id=$appointed_leader"} \
         "-Daeron.cluster.service.count=1" \
         "-Daeron.cluster.service.id=0" \

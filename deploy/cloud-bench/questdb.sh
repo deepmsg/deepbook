@@ -75,7 +75,7 @@ exec_sql_file() { # <sql-file>
                 cb_scp_to "$tmp" "$JUMP" "$remote" </dev/null
                 rm -f "$tmp"
                 response=$(cb_ssh "$JUMP" "curl -sS -G 'http://127.0.0.1:9000/exec' \
-                    --data-urlencode 'query@$remote' </dev/null")
+                    --data-urlencode 'query@$remote'" </dev/null)
                 printf '%s\n' "$response"
                 case "$response" in
                     *'"error"'*) return 1 ;;

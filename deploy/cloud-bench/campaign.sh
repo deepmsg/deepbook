@@ -107,6 +107,9 @@ suite4() {
     mkdir -p "$out"
     "$HERE/questdb.sh" start
     "$HERE/questdb.sh" reset
+    # A fresh cluster starts its log at the beginning; a checkpoint left by an
+    # earlier run would make the sink resume past it and write nothing.
+    cb_ssh "$(cb_member_host "$CLUSTER_SINK_NODE")" "rm -rf '$CLUSTER_SINK_CHECKPOINT_DIR'"
     dpdk_bind
     cb_run_cluster up
     "$HERE/gateways.sh" start

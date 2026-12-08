@@ -10,7 +10,7 @@ use deepbook_types::{
     AccountId, EMPTY_ORDER_ID, LogPos, OrderId, OrderState, Price, Qty, Seq, Side, SymbolId,
 };
 
-use crate::book::{Book, BookView, OrderCold, OrderHot, PriceLevel};
+use crate::book::{Book, BookView, OrderHot, PriceLevel};
 use crate::command::{
     CancelOrder, Command, NewOrder, OrdType, RejectReason, ReplaceOrder, TimeInForce,
 };
@@ -46,12 +46,92 @@ impl Default for EngineConfig {
     }
 }
 
+/// How many accounts the dense open-order table covers before a sparse map
+/// takes over. The seat registry's accounts are small, so an order finds its
+/// count with an index instead of a SipHash on every command.
+const OPEN_ORDERS_DENSE_LIMIT: usize = 65_536;
+
+/// Per-account counts of resting orders.
+struct OpenOrders {
+    dense: Vec<u32>,
+    sparse: HashMap<AccountId, usize>,
+}
+
+impl OpenOrders {
+    fn new() -> Self {
+        Self {
+            dense: vec![0; OPEN_ORDERS_DENSE_LIMIT],
+            sparse: HashMap::new(),
+        }
+    }
+
+    fn from_entries(entries: &[(AccountId, usize)]) -> Self {
+        let mut orders = Self::new();
+        for &(account, count) in entries {
+            orders.set(account, count);
+        }
+        orders
+    }
+
+    fn set(&mut self, account: AccountId, count: usize) {
+        if let Some(slot) = self.dense.get_mut(account as usize) {
+            *slot = u32::try_from(count).unwrap_or(u32::MAX);
+        } else if count > 0 {
+            self.sparse.insert(account, count);
+        }
+    }
+
+    fn get(&self, account: AccountId) -> usize {
+        match self.dense.get(account as usize) {
+            Some(&count) => count as usize,
+            None => self.sparse.get(&account).copied().unwrap_or(0),
+        }
+    }
+
+    fn increment(&mut self, account: AccountId) {
+        let index = account as usize;
+        if let Some(count) = self.dense.get_mut(index) {
+            *count += 1;
+        } else {
+            *self.sparse.entry(account).or_insert(0) += 1;
+        }
+    }
+
+    fn decrement(&mut self, account: AccountId) {
+        let index = account as usize;
+        if let Some(count) = self.dense.get_mut(index) {
+            *count = count.saturating_sub(1);
+        } else if let Some(count) = self.sparse.get_mut(&account) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.sparse.remove(&account);
+            }
+        }
+    }
+
+    fn entries(&self) -> Vec<(AccountId, usize)> {
+        let mut entries: Vec<(AccountId, usize)> = self
+            .dense
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(account, count)| (account as AccountId, *count as usize))
+            .collect();
+        entries.extend(
+            self.sparse
+                .iter()
+                .map(|(account, count)| (*account, *count)),
+        );
+        entries
+    }
+}
+
 /// The matching engine.
 pub struct Engine {
     config: EngineConfig,
     book: Book,
     ids: IdMap,
-    open_orders: HashMap<AccountId, usize>,
+    open_orders: OpenOrders,
     kill_all: bool,
     killed_accounts: HashSet<AccountId>,
     last_log_pos: LogPos,
@@ -133,7 +213,7 @@ impl Engine {
         Self {
             book: Book::new(config.symbol, capacity),
             ids: IdMap::new(config.recent_order_window),
-            open_orders: HashMap::new(),
+            open_orders: OpenOrders::new(),
             kill_all: false,
             killed_accounts: HashSet::new(),
             last_log_pos: 0,
@@ -169,11 +249,7 @@ impl Engine {
     /// The state a cluster snapshot stores.
     #[must_use]
     pub fn snapshot(&self) -> EngineSnapshot {
-        let mut open_orders: Vec<(AccountId, usize)> = self
-            .open_orders
-            .iter()
-            .map(|(account, count)| (*account, *count))
-            .collect();
+        let mut open_orders: Vec<(AccountId, usize)> = self.open_orders.entries();
         open_orders.sort_unstable_by_key(|(account, _)| *account);
         let mut killed_accounts: Vec<AccountId> = self.killed_accounts.iter().copied().collect();
         killed_accounts.sort_unstable();
@@ -210,7 +286,7 @@ impl Engine {
             config,
             book,
             ids,
-            open_orders: snapshot.open_orders.iter().copied().collect(),
+            open_orders: OpenOrders::from_entries(&snapshot.open_orders),
             kill_all: snapshot.kill_all,
             killed_accounts: snapshot.killed_accounts.iter().copied().collect(),
             last_log_pos: snapshot.last_log_pos,
@@ -325,7 +401,6 @@ impl Engine {
             order.side,
             order.price.unwrap_or(0),
             order.qty,
-            order.cl_ord_id,
             order.ord_type == OrdType::Market,
             order.time_in_force == TimeInForce::Day,
         ) else {
@@ -335,8 +410,9 @@ impl Engine {
 
         // Risk and the order-shape checks. A rejection frees the slot but
         // keeps the client id in the window.
-        let killed = self.kill_all || self.killed_accounts.contains(&order.account);
-        let open = self.open_orders.get(&order.account).copied().unwrap_or(0);
+        let killed = self.kill_all
+            || (!self.killed_accounts.is_empty() && self.killed_accounts.contains(&order.account));
+        let open = self.open_orders.get(order.account);
         let rejection = if order.post_only && order.ord_type != OrdType::Limit {
             Some(RejectReason::InvalidPrice)
         } else if order.post_only && self.would_cross(order.side, order.price) {
@@ -364,25 +440,16 @@ impl Engine {
             return;
         }
 
-        let seen = Seen {
-            order_id,
-            state: SeenState::Active,
-            price: order.price,
-            qty: order.qty,
-            filled: 0,
-            notional: 0,
-            side: order.side,
-            symbol: self.config.symbol,
-        };
-        self.ids.insert(order.account, order.cl_ord_id, seen);
-
-        let cold = self.book.cold[slot as usize];
+        // The id window is written once, after the fills, with the final
+        // state: a fresh order's entry cannot be observed before the command
+        // ends, and the old `insert(Active)` + `mark(...)` paid for two
+        // probes of the same key.
         let hot = self.book.orders[slot as usize];
         let header = self.header();
         sink.emit(&Event::ExecutionReport(ExecutionReportEvent {
             header,
             order_id,
-            cl_ord_id: cold.cl_ord_id,
+            cl_ord_id: order.cl_ord_id,
             account: order.account,
             symbol: self.config.symbol,
             side: order.side,
@@ -398,26 +465,20 @@ impl Engine {
             reason: None,
         }));
 
-        self.match_taker(
-            slot,
-            order.side,
-            order.price,
-            order.time_in_force,
-            order.ord_type,
-            sink,
-        );
+        self.match_taker(slot, order.cl_ord_id, order.side, order.price, sink);
         // After the fills of this command, not between them: a recenter is
         // one deterministic move that every replica derives from the same
         // last trade price.
         self.book.recenter_if_needed();
 
         let hot = self.book.orders[slot as usize];
-        let cold = self.book.cold[slot as usize];
         if hot.leaves() == 0 {
-            self.mark(order.account, SeenState::Filled, hot, cold);
+            self.remember(order.account, order.cl_ord_id, SeenState::Filled, hot);
             self.book.free(slot);
         } else if order.time_in_force.rests(order.ord_type) {
+            self.book.store_cold(slot, order.cl_ord_id);
             self.book.insert_resting(slot);
+            self.remember(order.account, order.cl_ord_id, SeenState::Active, hot);
             self.increment_open(order.account);
             self.emit_book_update(order.side, hot.price, sink);
         } else {
@@ -425,7 +486,7 @@ impl Engine {
             let mut event = self.report_from_hot(
                 header,
                 &hot,
-                cold.cl_ord_id,
+                order.cl_ord_id,
                 ExecType::Canceled,
                 0,
                 None,
@@ -434,7 +495,7 @@ impl Engine {
             event.state = OrderState::Canceled;
             event.leaves_qty = 0;
             self.emit_report(sink, event);
-            self.mark(order.account, SeenState::Canceled, hot, cold);
+            self.remember(order.account, order.cl_ord_id, SeenState::Canceled, hot);
             self.book.free(slot);
         }
     }
@@ -447,12 +508,11 @@ impl Engine {
         sink: &mut impl EventSink,
     ) {
         let hot = self.book.orders[slot as usize];
-        let cold = self.book.cold[slot as usize];
         let header = self.header();
         let mut event = self.report_from_hot(
             header,
             &hot,
-            cold.cl_ord_id,
+            order.cl_ord_id,
             ExecType::Rejected,
             0,
             None,
@@ -461,7 +521,7 @@ impl Engine {
         event.state = OrderState::Rejected;
         event.leaves_qty = 0;
         let seen = self.seen_for(&hot, SeenState::Rejected);
-        self.ids.insert(order.account, cold.cl_ord_id, seen);
+        self.ids.insert(order.account, order.cl_ord_id, seen);
         self.book.free(slot);
         self.emit_report(sink, event);
     }
@@ -512,10 +572,9 @@ impl Engine {
     fn match_taker(
         &mut self,
         taker_slot: u32,
+        taker_cl_ord_id: ClientOrderId,
         side: Side,
         limit: Option<Price>,
-        _time_in_force: TimeInForce,
-        _ord_type: OrdType,
         sink: &mut impl EventSink,
     ) {
         let opposite = opposite(side);
@@ -569,7 +628,7 @@ impl Engine {
                     OrderState::Partial
                 };
             }
-            self.reduce_level(opposite, trade_px, trade_qty);
+            let level_qty = self.reduce_level(opposite, trade_px, trade_qty);
             self.book.last_trade = Some(trade_px);
 
             let maker_cold = self.book.cold[maker_slot as usize];
@@ -582,7 +641,7 @@ impl Engine {
                 maker_order_id: maker_now.id,
                 taker_order_id: taker_now.id,
                 maker_cl_ord_id: maker_cold.cl_ord_id,
-                taker_cl_ord_id: self.book.cold[taker_slot as usize].cl_ord_id,
+                taker_cl_ord_id,
                 maker_account: maker_now.account,
                 taker_account: taker_now.account,
                 price: trade_px,
@@ -594,7 +653,7 @@ impl Engine {
             let taker_event = self.report_from_hot(
                 header,
                 &taker_now,
-                self.book.cold[taker_slot as usize].cl_ord_id,
+                taker_cl_ord_id,
                 ExecType::Trade,
                 trade_qty,
                 Some(trade_px),
@@ -618,11 +677,21 @@ impl Engine {
                 self.book.unlink(maker_slot);
                 self.book.free(maker_slot);
                 self.decrement_open(maker_now.account);
-                self.mark(maker_now.account, SeenState::Filled, maker_now, maker_cold);
-                self.emit_book_update(opposite, trade_px, sink);
+                self.mark(
+                    maker_now.account,
+                    SeenState::Filled,
+                    maker_now,
+                    maker_cold.cl_ord_id,
+                );
+                self.emit_book_update_qty(opposite, trade_px, level_qty, sink);
             } else {
-                self.mark(maker_now.account, SeenState::Active, maker_now, maker_cold);
-                self.emit_book_update(opposite, trade_px, sink);
+                self.mark(
+                    maker_now.account,
+                    SeenState::Active,
+                    maker_now,
+                    maker_cold.cl_ord_id,
+                );
+                self.emit_book_update_qty(opposite, trade_px, level_qty, sink);
             }
 
             if self.book.orders[taker_slot as usize].leaves() == 0 {
@@ -649,7 +718,7 @@ impl Engine {
         );
         event.state = OrderState::Canceled;
         event.leaves_qty = 0;
-        self.mark(hot.account, SeenState::Canceled, hot, cold);
+        self.mark(hot.account, SeenState::Canceled, hot, cold.cl_ord_id);
         self.emit_report(sink, event);
         self.emit_book_update(hot.side, hot.price, sink);
     }
@@ -693,7 +762,7 @@ impl Engine {
             );
             event.state = OrderState::Canceled;
             event.leaves_qty = 0;
-            self.mark(hot.account, SeenState::Canceled, hot, cold);
+            self.mark(hot.account, SeenState::Canceled, hot, cold.cl_ord_id);
             self.emit_report(sink, event);
             self.emit_book_update(hot.side, hot.price, sink);
             return;
@@ -776,7 +845,7 @@ impl Engine {
             );
             event.state = OrderState::Canceled;
             event.leaves_qty = 0;
-            self.mark(hot.account, SeenState::Canceled, hot, cold);
+            self.mark(hot.account, SeenState::Canceled, hot, cold.cl_ord_id);
             self.emit_report(sink, event);
             self.emit_book_update(hot.side, hot.price, sink);
         }
@@ -823,7 +892,9 @@ impl Engine {
 
         // Validate the new shape and risk before touching the book, so a
         // refused replace leaves the original in place.
-        let killed = self.kill_all || self.killed_accounts.contains(&request.account);
+        let killed = self.kill_all
+            || (!self.killed_accounts.is_empty()
+                && self.killed_accounts.contains(&request.account));
         let rejection = if request.qty <= hot.filled {
             Some(RejectReason::InvalidQuantity)
         } else if (request.ord_type == OrdType::Limit && request.price.is_none())
@@ -912,7 +983,7 @@ impl Engine {
                 order.qty = request.qty;
                 order.is_day = request.time_in_force == TimeInForce::Day;
             }
-            self.reduce_level(hot.side, hot.price, old_leaves - new_leaves);
+            let level_qty = self.reduce_level(hot.side, hot.price, old_leaves - new_leaves);
             let updated = self.book.orders[slot as usize];
             let header = self.header();
             let event = self.report_from_hot(
@@ -924,9 +995,9 @@ impl Engine {
                 None,
                 None,
             );
-            self.mark(request.account, SeenState::Active, updated, cold);
+            self.mark(request.account, SeenState::Active, updated, cold.cl_ord_id);
             self.emit_report(sink, event);
-            self.emit_book_update(hot.side, hot.price, sink);
+            self.emit_book_update_qty(hot.side, hot.price, level_qty, sink);
             return;
         }
 
@@ -955,21 +1026,14 @@ impl Engine {
             None,
             None,
         );
-        self.mark(request.account, SeenState::Active, updated, cold);
+        self.mark(request.account, SeenState::Active, updated, cold.cl_ord_id);
         self.emit_report(sink, event);
         self.emit_book_update(hot.side, hot.price, sink);
 
-        self.match_taker(
-            slot,
-            hot.side,
-            request.price,
-            request.time_in_force,
-            request.ord_type,
-            sink,
-        );
+        self.match_taker(slot, cold.cl_ord_id, hot.side, request.price, sink);
         let after = self.book.orders[slot as usize];
         if after.leaves() == 0 {
-            self.mark(request.account, SeenState::Filled, after, cold);
+            self.mark(request.account, SeenState::Filled, after, cold.cl_ord_id);
             self.book.free(slot);
         } else if request.time_in_force.rests(request.ord_type) {
             self.book.insert_resting(slot);
@@ -988,7 +1052,7 @@ impl Engine {
             );
             event.state = OrderState::Canceled;
             event.leaves_qty = 0;
-            self.mark(request.account, SeenState::Canceled, after, cold);
+            self.mark(request.account, SeenState::Canceled, after, cold.cl_ord_id);
             self.book.free(slot);
             self.emit_report(sink, event);
         }
@@ -1075,6 +1139,20 @@ impl Engine {
 
     fn emit_book_update(&mut self, side: Side, price: Price, sink: &mut impl EventSink) {
         let qty = self.book.level_qty(side, price);
+        self.emit_book_update_qty(side, price, qty, sink);
+    }
+
+    /// Emit a book update with a quantity the caller already has.
+    ///
+    /// The match loop learns the level's new total from `reduce_level`; looking
+    /// it up again would walk the same price band twice.
+    fn emit_book_update_qty(
+        &mut self,
+        side: Side,
+        price: Price,
+        qty: Qty,
+        sink: &mut impl EventSink,
+    ) {
         let md_seq = self.book.next_md_seq();
         let header = self.header();
         sink.emit(&Event::BookUpdate(BookUpdateEvent {
@@ -1087,28 +1165,44 @@ impl Engine {
         }));
     }
 
-    fn reduce_level(&mut self, side: Side, price: Price, qty: Qty) {
+    fn reduce_level(&mut self, side: Side, price: Price, qty: Qty) -> Qty {
         if let Some(level) = self.book.level_mut(side, price) {
             level.total_qty -= qty;
+            level.total_qty
+        } else {
+            0
         }
     }
 
     fn increment_open(&mut self, account: AccountId) {
-        *self.open_orders.entry(account).or_insert(0) += 1;
+        self.open_orders.increment(account);
     }
 
     fn decrement_open(&mut self, account: AccountId) {
-        if let Some(count) = self.open_orders.get_mut(&account) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.open_orders.remove(&account);
-            }
-        }
+        self.open_orders.decrement(account);
     }
 
-    fn mark(&mut self, account: AccountId, state: SeenState, hot: OrderHot, cold: OrderCold) {
+    fn mark(
+        &mut self,
+        account: AccountId,
+        state: SeenState,
+        hot: OrderHot,
+        cl_ord_id: ClientOrderId,
+    ) {
         let seen = self.seen_for(&hot, state);
-        self.ids.mark(account, cold.cl_ord_id, seen);
+        self.ids.mark(account, cl_ord_id, seen);
+    }
+
+    /// Write a fresh order's final id-window entry.
+    fn remember(
+        &mut self,
+        account: AccountId,
+        cl_ord_id: ClientOrderId,
+        state: SeenState,
+        hot: OrderHot,
+    ) {
+        let seen = self.seen_for(&hot, state);
+        self.ids.insert(account, cl_ord_id, seen);
     }
 
     fn seen_for(&self, hot: &OrderHot, state: SeenState) -> Seen {
@@ -1231,6 +1325,8 @@ fn crosses(side: Side, limit: Option<Price>, maker_price: Price) -> bool {
 fn average(notional: i128, filled: Qty) -> Price {
     if filled == 0 {
         0
+    } else if let (Ok(notional), Ok(filled)) = (u64::try_from(notional), u64::try_from(filled)) {
+        i64::try_from(notional / filled).unwrap_or(0)
     } else {
         i64::try_from(notional / i128::from(filled)).unwrap_or(0)
     }

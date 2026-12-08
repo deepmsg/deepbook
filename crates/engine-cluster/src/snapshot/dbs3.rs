@@ -95,9 +95,9 @@ pub fn encode_service(snapshot: &ServiceSnapshot) -> Result<Vec<u8>, CodecError>
                 out.extend_from_slice(id.as_bytes());
             }
             let payload_len =
-                u32::try_from(entry.payload.len()).map_err(|_| CodecError::TooLarge)?;
+                u32::try_from(entry.payload().len()).map_err(|_| CodecError::TooLarge)?;
             out.extend_from_slice(&payload_len.to_le_bytes());
-            out.extend_from_slice(&entry.payload);
+            out.extend_from_slice(entry.payload());
         }
     }
     Ok(out)
@@ -180,14 +180,14 @@ pub fn decode_service(bytes: &[u8]) -> Result<ServiceSnapshot, CodecError> {
             if payload_len as usize > MAX_ENTRY_PAYLOAD {
                 return Err(CodecError::BadCount(payload_len));
             }
-            let payload = reader.take(payload_len as usize)?.to_vec();
+            let payload = reader.take(payload_len as usize)?;
             entries.push(OutboxEntry {
                 seat_seq,
                 liquidity,
                 payload_kind,
                 flags: entry_flags,
                 replace_req_cl_ord_id,
-                payload,
+                payload: crate::outbox::OutboxPayload::from_slice(payload),
             });
         }
         let seat = SeatSnapshot {
@@ -222,21 +222,21 @@ mod tests {
         ClientOrderId::from_padded_bytes(*b"00000000000000000042")
     }
 
-    fn event(byte: u8) -> Vec<u8> {
-        vec![byte; 106]
+    fn event(byte: u8) -> [u8; 106] {
+        [byte; 106]
     }
 
     fn populated() -> ServiceSnapshot {
         let mut first = SeatOutbox::new(7, 11);
         first.set_epoch(3);
-        first.push_engine_event(0, false, None, event(1));
-        first.push_engine_event(2, true, Some(client_order_id()), event(2));
+        first.push_engine_event(0, false, None, &event(1));
+        first.push_engine_event(2, true, Some(client_order_id()), &event(2));
         first.push_malformed_reject(0, 5, true, 101);
         first.ack(3);
 
         let mut second = SeatOutbox::new(9, 12);
         second.set_epoch(4);
-        second.push_engine_event(0, false, None, event(3));
+        second.push_engine_event(0, false, None, &event(3));
         second.overflow();
 
         ServiceSnapshot {
@@ -284,9 +284,9 @@ mod tests {
     #[test]
     fn seats_are_sorted_and_restorable() {
         let mut first = SeatOutbox::new(9, 12);
-        first.push_engine_event(0, false, None, event(1));
+        first.push_engine_event(0, false, None, &event(1));
         let mut second = SeatOutbox::new(7, 11);
-        second.push_engine_event(0, false, None, event(2));
+        second.push_engine_event(0, false, None, &event(2));
         let snapshot = ServiceSnapshot {
             engine_blob: b"DBS2".to_vec(),
             md_seq: None,
@@ -355,10 +355,33 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_above_the_inline_bound_round_trips() {
+        // A restored snapshot may hold an entry the engine no longer emits; the
+        // payload spills to the heap and must survive the codec byte for byte.
+        let large = vec![0x5A_u8; 200];
+        let mut seat = SeatOutbox::new(7, 11);
+        seat.push_engine_event(0, false, None, &large);
+        let snapshot = ServiceSnapshot {
+            engine_blob: b"DBS2".to_vec(),
+            md_seq: None,
+            seats: vec![seat.snapshot()],
+        };
+        let bytes = encode_service(&snapshot).expect("encode");
+        let decoded = decode_service(&bytes).expect("decode");
+        let entry = decoded.seats[0].entries.first().expect("entry");
+        assert_eq!(entry.payload(), large.as_slice());
+        let restored = SeatOutbox::from_snapshot(decoded.seats[0].clone()).expect("restore");
+        assert_eq!(
+            restored.entries().next().expect("entry").payload(),
+            large.as_slice()
+        );
+    }
+
+    #[test]
     fn rejects_corrupt_entries() {
         // One seat, one entry: the entry fields are easy to locate.
         let mut seat = SeatOutbox::new(7, 11);
-        seat.push_engine_event(0, false, None, event(1));
+        seat.push_engine_event(0, false, None, &event(1));
         let snapshot = ServiceSnapshot {
             engine_blob: Vec::new(),
             md_seq: None,
@@ -389,7 +412,7 @@ mod tests {
         let mut seat = SeatOutbox::new(7, 11);
         seat.begin_resync();
         for _ in 0..4096 {
-            seat.push_engine_event(0, true, None, event(0));
+            seat.push_engine_event(0, true, None, &event(0));
         }
         assert!(seat.buffered_bytes() < MAX_SEAT_OUTBOX_BYTES);
         let snapshot = SeatSnapshot {

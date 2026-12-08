@@ -46,5 +46,6 @@ pub use snapshot::{
     BookSnapshot, EngineSnapshot, LevelSnapshot, OrderSlotSnapshot, SeenEntry, SnapshotError,
 };
 pub use wire::{
-    WireError, decode_command, decode_event, encode_command, encode_event, reject_reason_code,
+    MAX_ENCODED_EVENT_LEN, WireError, decode_command, decode_event, encode_command, encode_event,
+    encode_event_into, reject_reason_code,
 };

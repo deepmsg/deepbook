@@ -69,18 +69,27 @@ Usage: engine-container [options] [properties file ...]
   -h, --help     print this message
 
 The engine settings are deepbook.engine.symbol, deepbook.engine.max-orders and
-deepbook.engine.recent-window. The pre-trade limits are deepbook.risk.max-order-qty,
-deepbook.risk.max-notional, deepbook.risk.price-band-ticks,
-deepbook.risk.fat-finger-ticks, deepbook.risk.reference-price,
-deepbook.risk.max-open-orders and deepbook.risk.self-trade (none, cancel-resting
-or reject-taker). deepbook.seats names the shared seat registry; with it,
+deepbook.engine.recent-window. deepbook.apply.cpu, deepbook.metrics.cpu and
+deepbook.marketdata.recovery.cpu pin those threads (unset keeps the process
+mask); a bad CPU stops the container, and the launcher must give the process a
+CPU set with the spare cores in it. deepbook.egress.batch offers a seat's ready
+events as one frame (the gateway must be the matching build). The pre-trade
+limits are deepbook.risk.max-order-qty, deepbook.risk.max-notional,
+deepbook.risk.price-band-ticks, deepbook.risk.fat-finger-ticks,
+deepbook.risk.reference-price, deepbook.risk.max-open-orders and
+deepbook.risk.self-trade (none, cancel-resting or reject-taker). deepbook.seats names the shared seat registry; with it,
 max-open-orders must be at most 4096. A malformed value is refused at startup. The media driver and
 the archive are separate processes in the same -Daeron.dir.";
 
 fn main() -> ExitCode {
     // Off unless DEEPMSG_LOG_DIR is set. A bad configuration stops the
     // container rather than quietly writing no lines (the launcher fixes it).
-    let _log = match Guard::from_env_with(EngineComponent, &COMPONENTS, None) {
+    // The pinner lets DEEPMSG_LOG_CPU move the log writer off the apply core.
+    let _log = match Guard::from_env_with(
+        EngineComponent,
+        &COMPONENTS,
+        Some(sys::set_current_thread_affinity),
+    ) {
         Ok(guard) => guard,
         Err(error) => {
             eprintln!("{NAME}: the log configuration is refused: {error}");
@@ -125,6 +134,9 @@ fn run() -> Result<(), String> {
              (see `aeron.cluster.*` in deepmsg's `docs/compat.md`)"
         )
     })?;
+    let apply_cpu = property_cpu(&properties, "deepbook.apply.cpu")?;
+    let metrics_cpu = property_cpu(&properties, "deepbook.metrics.cpu")?;
+    let recovery_cpu = property_cpu(&properties, "deepbook.marketdata.recovery.cpu")?;
     let engine_config = engine_config(&properties)?;
     println!("{NAME}: {}", describe_risk(&engine_config.risk));
     let seats = seat_registry(&properties)?;
@@ -144,28 +156,25 @@ fn run() -> Result<(), String> {
         // The responder owns the recovery channels; the service's publisher
         // only publishes incrementals.
         if let Some(cell) = service.market_snapshot_handle() {
-            std::thread::Builder::new()
-                .name("deepbook-md-recovery".to_owned())
-                .spawn(move || {
-                    let mut responder = match DeepmsgRecoveryResponder::connect(&deepmsg) {
-                        Ok(responder) => responder,
-                        Err(error) => {
-                            eprintln!("engine: market data recovery: {error}");
-                            return;
-                        }
-                    };
-                    loop {
-                        let snapshot = match cell.lock() {
-                            Ok(snapshot) => snapshot.clone(),
-                            Err(_) => break,
-                        };
-                        if let Err(error) = responder.poll_snapshot(&snapshot) {
-                            eprintln!("engine: market data recovery: {error}");
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+            spawn_pinned("deepbook-md-recovery", recovery_cpu, move || {
+                let mut responder = match DeepmsgRecoveryResponder::connect(&deepmsg) {
+                    Ok(responder) => responder,
+                    Err(error) => {
+                        eprintln!("engine: market data recovery: {error}");
+                        return;
                     }
-                })
-                .map_err(|error| format!("cannot start the market-data responder: {error}"))?;
+                };
+                loop {
+                    let snapshot = match cell.lock() {
+                        Ok(snapshot) => snapshot.clone(),
+                        Err(_) => break,
+                    };
+                    if let Err(error) = responder.poll_snapshot(&snapshot) {
+                        eprintln!("engine: market data recovery: {error}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })?;
         }
         service
     } else {
@@ -177,6 +186,7 @@ fn run() -> Result<(), String> {
             .map_err(|error| error.to_string())?,
         None => service,
     };
+    let service = service.with_egress_batch(property(&properties, "deepbook.egress.batch", false)?);
 
     sys::set_current_thread_name("deepbook-engine")
         .map_err(|error| format!("the thread cannot be named: {error}"))?;
@@ -187,8 +197,15 @@ fn run() -> Result<(), String> {
             .parse()
             .map_err(|_| format!("deepbook.metrics.bind={metrics_bind} is not IP:port"))?;
         let page = Arc::clone(&metrics);
-        deepbook_http::serve_metrics(bind, move || engine_metrics::prometheus(&page))
-            .map_err(|error| format!("cannot serve metrics on {bind}: {error}"))?;
+        deepbook_http::serve_metrics_with(
+            bind,
+            move || engine_metrics::prometheus(&page),
+            move || match metrics_cpu {
+                Some(cpu) => sys::set_current_thread_affinity(cpu),
+                None => Ok(()),
+            },
+        )
+        .map_err(|error| format!("cannot serve metrics on {bind}: {error}"))?;
         println!("{NAME}: metrics on {bind}");
     }
     let mut idle = Strategy::by_agrona_name(&config.idle_strategy).ok_or_else(|| {
@@ -199,6 +216,14 @@ fn run() -> Result<(), String> {
     })?;
 
     let mut agent = ClusteredServiceAgent::launch(config, service).map_err(|e| e.to_string())?;
+    // After the launch: a thread the agent spawns inherits its creator's mask,
+    // so pinning the apply thread first would pin the log writer with it. The
+    // launcher must give this process a CPU set that contains the spare cores
+    // (a single-core `taskset` still confines every thread).
+    if let Some(cpu) = apply_cpu {
+        sys::set_current_thread_affinity(cpu)
+            .map_err(|error| format!("deepbook.apply.cpu={cpu}: {error}"))?;
+    }
     if let Err(error) = sys::install_stop_handler() {
         let _ = agent.close();
         return Err(format!("could not install the signal handler: {error}"));
@@ -265,6 +290,56 @@ const fn self_trade_name(value: SelfTradePrevention) -> &'static str {
         SelfTradePrevention::None => "none",
         SelfTradePrevention::CancelResting => "cancel-resting",
         SelfTradePrevention::RejectTaker => "reject-taker",
+    }
+}
+
+/// A CPU number from a property: absent, empty and `none` mean "no pin".
+fn property_cpu(properties: &Properties, name: &str) -> Result<Option<i32>, String> {
+    let Some(value) = properties.get(name) else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let cpu: i32 = value
+        .parse()
+        .map_err(|_| format!("{name}={value} is not a CPU number"))?;
+    if cpu < 0 {
+        return Err(format!("{name}={value} is negative"));
+    }
+    Ok(Some(cpu))
+}
+
+/// Start a thread and wait until it has pinned itself (when it was asked to).
+///
+/// A bad CPU fails the container at startup instead of leaving the thread
+/// silently on the apply core.
+fn spawn_pinned<F>(
+    name: &str,
+    cpu: Option<i32>,
+    body: F,
+) -> Result<std::thread::JoinHandle<()>, String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let handle = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let pinned = match cpu {
+                Some(cpu) => sys::set_current_thread_affinity(cpu)
+                    .map_err(|error| format!("deepbook CPU {cpu}: {error}")),
+                None => Ok(()),
+            };
+            let _ = ready.send(pinned);
+            body();
+        })
+        .map_err(|error| format!("cannot start {name}: {error}"))?;
+    match started.recv() {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(error)) => Err(format!("{name}: {error}")),
+        Err(_) => Err(format!("{name} stopped before it started")),
     }
 }
 

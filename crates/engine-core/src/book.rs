@@ -88,6 +88,12 @@ impl OrderHot {
     pub(crate) fn average_price(&self) -> Price {
         if self.filled == 0 {
             0
+        } else if let (Ok(notional), Ok(filled)) =
+            (u64::try_from(self.notional), u64::try_from(self.filled))
+        {
+            // The common case: a 64-bit division is one instruction, while the
+            // 128-bit path calls `__divti3`.
+            i64::try_from(notional / filled).unwrap_or(0)
         } else {
             i64::try_from(self.notional / i128::from(self.filled)).unwrap_or(0)
         }
@@ -264,7 +270,6 @@ impl Book {
         side: Side,
         price: Price,
         qty: Qty,
-        cl_ord_id: ClientOrderId,
         is_market: bool,
         is_day: bool,
     ) -> Option<(OrderId, u32)> {
@@ -291,8 +296,16 @@ impl Book {
             is_market,
             is_day,
         };
-        self.cold[index] = OrderCold { cl_ord_id };
         Some((id, slot))
+    }
+
+    /// Record the client id of a slot about to rest.
+    ///
+    /// `allocate` deliberately leaves `cold` alone: an IOC order that never
+    /// rests would otherwise touch a cold cache line it never reads. Every
+    /// path that leaves an order on the book calls this first.
+    pub fn store_cold(&mut self, slot: u32, cl_ord_id: ClientOrderId) {
+        self.cold[slot as usize] = OrderCold { cl_ord_id };
     }
 
     /// Return a slot to the free list.
@@ -813,8 +826,9 @@ mod tests {
     fn rest(book: &mut Book, side: Side, price: Price, qty: Qty, id: &str) {
         let cl_ord_id: ClientOrderId = id.parse().expect("client order id");
         let (_, slot) = book
-            .allocate(1, side, price, qty, cl_ord_id, false, false)
+            .allocate(1, side, price, qty, false, false)
             .expect("slot");
+        book.store_cold(slot, cl_ord_id);
         book.insert_resting(slot);
     }
 

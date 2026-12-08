@@ -139,15 +139,32 @@ pub fn decode_command(bytes: &[u8]) -> Result<Command, WireError> {
     }
 }
 
+/// The largest event this codec writes.
+///
+/// A seat outbox stores its payload inline, so the bound is part of the
+/// allocation-free apply path. The longest record is an execution report with
+/// a fill price: 106 bytes.
+pub const MAX_ENCODED_EVENT_LEN: usize = 112;
+
 /// Encode an event.
 #[must_use]
 pub fn encode_event(event: &Event) -> Vec<u8> {
-    let mut out = Vec::with_capacity(96);
+    let mut out = Vec::with_capacity(MAX_ENCODED_EVENT_LEN);
+    encode_event_into(event, &mut out);
+    out
+}
+
+/// Encode an event into a caller-owned buffer.
+///
+/// The buffer is cleared first. Reusing it is what keeps the apply thread's
+/// steady state allocation-free.
+pub fn encode_event_into(event: &Event, out: &mut Vec<u8>) {
+    out.clear();
     out.push(VERSION);
     match event {
         Event::ExecutionReport(report) => {
             out.push(10);
-            put_header(&mut out, report.header);
+            put_header(out, report.header);
             out.extend_from_slice(&report.order_id.to_le_bytes());
             out.extend_from_slice(report.cl_ord_id.as_bytes());
             out.extend_from_slice(&report.account.to_le_bytes());
@@ -155,10 +172,10 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
             out.push(side_byte(report.side));
             out.push(exec_type_byte(report.exec_type));
             out.push(state_byte(report.state));
-            put_price(&mut out, report.price);
+            put_price(out, report.price);
             out.extend_from_slice(&report.order_qty.to_le_bytes());
             out.extend_from_slice(&report.last_qty.to_le_bytes());
-            put_price(&mut out, report.last_px);
+            put_price(out, report.last_px);
             out.extend_from_slice(&report.leaves_qty.to_le_bytes());
             out.extend_from_slice(&report.cum_qty.to_le_bytes());
             out.extend_from_slice(&report.avg_px.to_le_bytes());
@@ -166,7 +183,7 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
         }
         Event::CancelReject(reject) => {
             out.push(11);
-            put_header(&mut out, reject.header);
+            put_header(out, reject.header);
             match reject.order_id {
                 Some(order_id) => {
                     out.push(1);
@@ -183,7 +200,7 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
         }
         Event::Trade(trade) => {
             out.push(12);
-            put_header(&mut out, trade.header);
+            put_header(out, trade.header);
             out.extend_from_slice(&trade.maker_order_id.to_le_bytes());
             out.extend_from_slice(&trade.taker_order_id.to_le_bytes());
             out.extend_from_slice(trade.maker_cl_ord_id.as_bytes());
@@ -196,7 +213,7 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
         }
         Event::BookUpdate(update) => {
             out.push(13);
-            put_header(&mut out, update.header);
+            put_header(out, update.header);
             out.extend_from_slice(&update.symbol.to_le_bytes());
             out.push(side_byte(update.side));
             out.extend_from_slice(&update.price.to_le_bytes());
@@ -205,14 +222,13 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
         }
         Event::Snapshot(snapshot) => {
             out.push(14);
-            put_header(&mut out, snapshot.header);
+            put_header(out, snapshot.header);
             out.extend_from_slice(&snapshot.symbol.to_le_bytes());
             out.extend_from_slice(&snapshot.md_seq.to_le_bytes());
             out.extend_from_slice(&snapshot.book_hash.to_le_bytes());
             out.extend_from_slice(&snapshot.last_log_pos.to_le_bytes());
         }
     }
-    out
 }
 
 /// Decode an event.
@@ -667,6 +683,11 @@ mod tests {
         ];
         for event in events {
             let bytes = encode_event(&event);
+            assert!(
+                bytes.len() <= MAX_ENCODED_EVENT_LEN,
+                "{event:?} encodes to {} bytes, above the inline payload bound",
+                bytes.len()
+            );
             assert_eq!(Ok(event), decode_event(&bytes));
         }
     }

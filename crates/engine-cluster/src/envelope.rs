@@ -43,6 +43,8 @@ pub mod egress_kind {
     pub const BIND_REJECTED: u8 = 11;
     /// `SeatEvent`.
     pub const SEAT_EVENT: u8 = 12;
+    /// `SeatEventBatch`: several seat events for one seat in one offer.
+    pub const SEAT_EVENT_BATCH: u8 = 14;
     /// `FenceEvicted`.
     pub const FENCE_EVICTED: u8 = 13;
 }
@@ -345,6 +347,192 @@ pub struct SeatEvent<'a> {
     pub payload: &'a [u8],
 }
 
+impl SeatEvent<'_> {
+    /// The entry's flag byte.
+    #[must_use]
+    pub const fn flags(&self) -> u8 {
+        let mut flags = 0_u8;
+        if self.resync {
+            flags |= FLAG_RESYNC;
+        }
+        if self.replace_req_cl_ord_id.is_some() {
+            flags |= FLAG_REPLACE_REQ;
+        }
+        flags
+    }
+}
+
+/// Several seat events for one seat, encoded as one egress frame.
+///
+/// A seat at 60k orders/s emits two events per order; one Aeron offer per event
+/// is the apply thread's largest per-order transport cost. The batch keeps the
+/// per-entry fields identical to [`SeatEvent`] and shares the seat, epoch and
+/// generation in the frame header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeatEventBatch<'a> {
+    /// The seat.
+    pub seat_id: u16,
+    /// The seat epoch the events belong to.
+    pub epoch: u64,
+    /// The journal generation.
+    pub generation: u64,
+    /// How many entries `entries` holds.
+    pub count: u32,
+    /// The encoded entries (the `SeatEvent` body minus the shared fields).
+    pub entries: &'a [u8],
+}
+
+impl<'a> SeatEventBatch<'a> {
+    /// Iterate the entries; a malformed entry is yielded as an error and the
+    /// iterator then stops.
+    #[must_use]
+    pub fn iter(&self) -> SeatEventBatchIter<'a> {
+        SeatEventBatchIter {
+            seat_id: self.seat_id,
+            epoch: self.epoch,
+            generation: self.generation,
+            remaining: self.count,
+            reader: Reader::new(self.entries),
+        }
+    }
+}
+
+/// The entries of a [`SeatEventBatch`].
+pub struct SeatEventBatchIter<'a> {
+    seat_id: u16,
+    epoch: u64,
+    generation: u64,
+    remaining: u32,
+    reader: Reader<'a>,
+}
+
+impl<'a> Iterator for SeatEventBatchIter<'a> {
+    type Item = Result<SeatEvent<'a>, EnvelopeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        Some(read_seat_event_entry(
+            &mut self.reader,
+            self.seat_id,
+            self.epoch,
+            self.generation,
+        ))
+    }
+}
+
+/// The fewest bytes one batch entry can take: sequence, three tag bytes and
+/// the payload length.
+pub const MIN_SEAT_EVENT_ENTRY: usize = 8 + 1 + 1 + 1 + 4;
+
+/// Append one entry to a batch body.
+///
+/// The caller builds a body with this and hands it to
+/// [`Egress::SeatEventBatch`]; the entry format is the single-event format
+/// minus the shared seat header.
+///
+/// # Errors
+///
+/// [`EnvelopeError`] for an out-of-range tag or a malformed replace request.
+pub fn append_seat_event_entry(
+    out: &mut Vec<u8>,
+    event: &SeatEvent<'_>,
+) -> Result<(), EnvelopeError> {
+    check_seat_event(event)?;
+    out.extend_from_slice(&event.seat_seq.to_le_bytes());
+    out.push(event.liquidity);
+    out.push(event.payload_kind);
+    out.push(event.flags());
+    if let Some(id) = event.replace_req_cl_ord_id {
+        out.extend_from_slice(id.as_bytes());
+    }
+    let payload_len = u32::try_from(event.payload.len()).map_err(|_| EnvelopeError::TooLarge)?;
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(event.payload);
+    Ok(())
+}
+
+fn check_seat_event(event: &SeatEvent<'_>) -> Result<(), EnvelopeError> {
+    if event.liquidity > 2 {
+        return Err(EnvelopeError::BadEnum(event.liquidity));
+    }
+    if event.payload_kind > KIND_MALFORMED_REJECT {
+        return Err(EnvelopeError::BadEnum(event.payload_kind));
+    }
+    if event.payload.is_empty() {
+        return Err(EnvelopeError::BadLength);
+    }
+    if event.payload_kind == KIND_MALFORMED_REJECT && event.payload.len() != MALFORMED_REJECT_LEN {
+        return Err(EnvelopeError::BadLength);
+    }
+    if event.replace_req_cl_ord_id.is_some() && event.payload_kind != KIND_ENGINE_EVENT {
+        return Err(EnvelopeError::BadEnum(event.payload_kind));
+    }
+    if event.payload_kind == KIND_MALFORMED_REJECT
+        && (event.resync || event.replace_req_cl_ord_id.is_some() || event.liquidity != 0)
+    {
+        return Err(EnvelopeError::BadEnum(event.payload_kind));
+    }
+    Ok(())
+}
+
+fn read_seat_event_entry<'a>(
+    reader: &mut Reader<'a>,
+    seat_id: u16,
+    epoch: u64,
+    generation: u64,
+) -> Result<SeatEvent<'a>, EnvelopeError> {
+    let seat_seq = reader.u64()?;
+    let liquidity = reader.u8()?;
+    if liquidity > 2 {
+        return Err(EnvelopeError::BadEnum(liquidity));
+    }
+    let payload_kind = reader.u8()?;
+    if payload_kind > KIND_MALFORMED_REJECT {
+        return Err(EnvelopeError::BadEnum(payload_kind));
+    }
+    let flags = reader.u8()?;
+    if flags & !(FLAG_RESYNC | FLAG_REPLACE_REQ) != 0 {
+        return Err(EnvelopeError::BadEnum(flags));
+    }
+    if payload_kind == KIND_MALFORMED_REJECT && (flags != 0 || liquidity != 0) {
+        return Err(EnvelopeError::BadEnum(payload_kind));
+    }
+    let replace_req_cl_ord_id = if flags & FLAG_REPLACE_REQ != 0 {
+        let bytes: [u8; ClientOrderId::LENGTH] = reader
+            .take(ClientOrderId::LENGTH)?
+            .try_into()
+            .map_err(|_| EnvelopeError::Truncated)?;
+        Some(ClientOrderId::from_padded_bytes(bytes))
+    } else {
+        None
+    };
+    if replace_req_cl_ord_id.is_some() && payload_kind != KIND_ENGINE_EVENT {
+        return Err(EnvelopeError::BadEnum(payload_kind));
+    }
+    let declared = usize::try_from(reader.u32()?).map_err(|_| EnvelopeError::TooLarge)?;
+    if declared == 0 || declared > reader.remaining() {
+        return Err(EnvelopeError::BadLength);
+    }
+    let payload = reader.take(declared)?;
+    if payload_kind == KIND_MALFORMED_REJECT && payload.len() != MALFORMED_REJECT_LEN {
+        return Err(EnvelopeError::BadLength);
+    }
+    Ok(SeatEvent {
+        seat_id,
+        epoch,
+        generation,
+        seat_seq,
+        liquidity,
+        payload_kind,
+        resync: flags & FLAG_RESYNC != 0,
+        replace_req_cl_ord_id,
+        payload,
+    })
+}
+
 /// `FenceEvicted`: a newer bind took the seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FenceEvicted {
@@ -365,9 +553,15 @@ pub enum Egress<'a> {
     BindRejected(BindRejected),
     /// One outbox entry.
     SeatEvent(SeatEvent<'a>),
+    /// Several outbox entries for one seat, offered as one frame.
+    SeatEventBatch(SeatEventBatch<'a>),
     /// A newer bind took the seat.
     FenceEvicted(FenceEvicted),
 }
+
+/// The largest egress frame this build writes: a seat event with a fill
+/// report and a replace request.
+pub const EGRESS_FRAME_CAPACITY: usize = 256;
 
 impl<'a> Egress<'a> {
     /// Encode the envelope, header included.
@@ -376,10 +570,24 @@ impl<'a> Egress<'a> {
     ///
     /// The payload or a length does not fit the format.
     pub fn encode(&self) -> Result<Vec<u8>, EnvelopeError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(EGRESS_FRAME_CAPACITY);
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Encode into a caller-owned buffer, clearing it first.
+    ///
+    /// `flush_seats` reuses one buffer for every offer; that is what keeps a
+    /// steady-state egress frame allocation-free.
+    ///
+    /// # Errors
+    ///
+    /// The payload or a length does not fit the format.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EnvelopeError> {
+        out.clear();
         match self {
             Self::SeatBound(message) => {
-                put_header(&mut out, egress_kind::SEAT_BOUND, 35)?;
+                put_header(out, egress_kind::SEAT_BOUND, 35)?;
                 out.extend_from_slice(&message.seat_id.to_le_bytes());
                 out.extend_from_slice(&message.epoch.to_le_bytes());
                 out.extend_from_slice(&message.generation.to_le_bytes());
@@ -388,75 +596,49 @@ impl<'a> Egress<'a> {
                 out.push(u8::from(message.resynced));
             }
             Self::BindRejected(message) => {
-                put_header(&mut out, egress_kind::BIND_REJECTED, 3)?;
+                put_header(out, egress_kind::BIND_REJECTED, 3)?;
                 out.extend_from_slice(&message.seat_id.to_le_bytes());
                 out.push(message.reason);
             }
             Self::SeatEvent(message) => {
-                if message.liquidity > 2 {
-                    return Err(EnvelopeError::BadEnum(message.liquidity));
-                }
-                if message.payload_kind > KIND_MALFORMED_REJECT {
-                    return Err(EnvelopeError::BadEnum(message.payload_kind));
-                }
-                if message.payload.is_empty() {
-                    return Err(EnvelopeError::BadLength);
-                }
-                if message.payload_kind == KIND_MALFORMED_REJECT
-                    && message.payload.len() != MALFORMED_REJECT_LEN
-                {
-                    return Err(EnvelopeError::BadLength);
-                }
-                if message.replace_req_cl_ord_id.is_some()
-                    && message.payload_kind != KIND_ENGINE_EVENT
-                {
-                    return Err(EnvelopeError::BadEnum(message.payload_kind));
-                }
-                let mut flags = 0_u8;
-                if message.resync {
-                    flags |= FLAG_RESYNC;
-                }
-                if message.replace_req_cl_ord_id.is_some() {
-                    flags |= FLAG_REPLACE_REQ;
-                }
-                if message.payload_kind == KIND_MALFORMED_REJECT {
-                    if flags != 0 {
-                        return Err(EnvelopeError::BadEnum(flags));
-                    }
-                    if message.liquidity != 0 {
-                        return Err(EnvelopeError::BadEnum(message.liquidity));
-                    }
-                }
+                check_seat_event(message)?;
                 let optional = usize::from(message.replace_req_cl_ord_id.is_some()) * 20;
-                let payload_len =
-                    u32::try_from(message.payload.len()).map_err(|_| EnvelopeError::TooLarge)?;
-                let body_len = 29_usize
-                    .checked_add(optional)
-                    .and_then(|length| length.checked_add(4))
+                let body_len = 2_usize
+                    .checked_add(8)
+                    .and_then(|length| length.checked_add(8))
+                    .and_then(|length| length.checked_add(8))
+                    .and_then(|length| length.checked_add(1 + 1 + 1 + optional + 4))
                     .and_then(|length| length.checked_add(message.payload.len()))
                     .ok_or(EnvelopeError::TooLarge)?;
-                put_header(&mut out, egress_kind::SEAT_EVENT, body_len)?;
+                put_header(out, egress_kind::SEAT_EVENT, body_len)?;
                 out.extend_from_slice(&message.seat_id.to_le_bytes());
                 out.extend_from_slice(&message.epoch.to_le_bytes());
                 out.extend_from_slice(&message.generation.to_le_bytes());
-                out.extend_from_slice(&message.seat_seq.to_le_bytes());
-                out.push(message.liquidity);
-                out.push(message.payload_kind);
-                out.push(flags);
-                if let Some(id) = message.replace_req_cl_ord_id {
-                    out.extend_from_slice(id.as_bytes());
+                append_seat_event_entry(out, message)?;
+            }
+            Self::SeatEventBatch(batch) => {
+                if batch.count == 0 {
+                    return Err(EnvelopeError::BadLength);
                 }
-                out.extend_from_slice(&payload_len.to_le_bytes());
-                out.extend_from_slice(message.payload);
+                let body_len = 2_usize
+                    .checked_add(8 + 8 + 4)
+                    .and_then(|length| length.checked_add(batch.entries.len()))
+                    .ok_or(EnvelopeError::TooLarge)?;
+                put_header(out, egress_kind::SEAT_EVENT_BATCH, body_len)?;
+                out.extend_from_slice(&batch.seat_id.to_le_bytes());
+                out.extend_from_slice(&batch.epoch.to_le_bytes());
+                out.extend_from_slice(&batch.generation.to_le_bytes());
+                out.extend_from_slice(&batch.count.to_le_bytes());
+                out.extend_from_slice(batch.entries);
             }
             Self::FenceEvicted(message) => {
-                put_header(&mut out, egress_kind::FENCE_EVICTED, 11)?;
+                put_header(out, egress_kind::FENCE_EVICTED, 11)?;
                 out.extend_from_slice(&message.seat_id.to_le_bytes());
                 out.extend_from_slice(&message.new_epoch.to_le_bytes());
                 out.push(message.reason);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Decode one complete egress envelope.
@@ -500,63 +682,35 @@ impl<'a> Egress<'a> {
                 let seat_id = reader.u16()?;
                 let epoch = reader.u64()?;
                 let generation = reader.u64()?;
-                let seat_seq = reader.u64()?;
-                let liquidity = reader.u8()?;
-                if liquidity > 2 {
-                    return Err(EnvelopeError::BadEnum(liquidity));
-                }
-                let payload_kind = reader.u8()?;
-                if payload_kind > KIND_MALFORMED_REJECT {
-                    return Err(EnvelopeError::BadEnum(payload_kind));
-                }
-                let flags = reader.u8()?;
-                if flags & !(FLAG_RESYNC | FLAG_REPLACE_REQ) != 0 {
-                    return Err(EnvelopeError::BadEnum(flags));
-                }
-                if payload_kind == KIND_MALFORMED_REJECT {
-                    if flags != 0 {
-                        return Err(EnvelopeError::BadEnum(flags));
-                    }
-                    if liquidity != 0 {
-                        return Err(EnvelopeError::BadEnum(liquidity));
-                    }
-                }
-                let replace_req_cl_ord_id = if flags & FLAG_REPLACE_REQ != 0 {
-                    let bytes: [u8; ClientOrderId::LENGTH] = reader
-                        .take(ClientOrderId::LENGTH)?
-                        .try_into()
-                        .map_err(|_| EnvelopeError::Truncated)?;
-                    Some(ClientOrderId::from_padded_bytes(bytes))
-                } else {
-                    None
-                };
-                let declared =
-                    usize::try_from(reader.u32()?).map_err(|_| EnvelopeError::TooLarge)?;
-                if declared != reader.remaining() {
+                let event = read_seat_event_entry(&mut reader, seat_id, epoch, generation)?;
+                if reader.remaining() != 0 {
                     return Err(EnvelopeError::BadLength);
                 }
-                let event_payload = reader.take(declared)?;
-                if event_payload.is_empty() {
+                Ok(Self::SeatEvent(event))
+            }
+            egress_kind::SEAT_EVENT_BATCH => {
+                let mut reader = Reader::new(payload);
+                let seat_id = reader.u16()?;
+                let epoch = reader.u64()?;
+                let generation = reader.u64()?;
+                let count = reader.u32()?;
+                if count == 0 {
                     return Err(EnvelopeError::BadLength);
                 }
-                if payload_kind == KIND_MALFORMED_REJECT
-                    && event_payload.len() != MALFORMED_REJECT_LEN
+                let remaining = reader.remaining();
+                if usize::try_from(count).map_err(|_| EnvelopeError::TooLarge)?
+                    * MIN_SEAT_EVENT_ENTRY
+                    > remaining
                 {
                     return Err(EnvelopeError::BadLength);
                 }
-                if replace_req_cl_ord_id.is_some() && payload_kind != KIND_ENGINE_EVENT {
-                    return Err(EnvelopeError::BadEnum(payload_kind));
-                }
-                Ok(Self::SeatEvent(SeatEvent {
+                let entries = reader.take(remaining)?;
+                Ok(Self::SeatEventBatch(SeatEventBatch {
                     seat_id,
                     epoch,
                     generation,
-                    seat_seq,
-                    liquidity,
-                    payload_kind,
-                    resync: flags & FLAG_RESYNC != 0,
-                    replace_req_cl_ord_id,
-                    payload: event_payload,
+                    count,
+                    entries,
                 }))
             }
             egress_kind::FENCE_EVICTED => {
@@ -821,6 +975,104 @@ mod tests {
             let bytes = message.encode().expect("encode");
             assert_eq!(Egress::decode(&bytes), Ok(message));
         }
+    }
+
+    #[test]
+    fn a_seat_event_batch_round_trips() {
+        let payload = event_payload();
+        let first = SeatEvent {
+            seat_id: 3,
+            epoch: 5,
+            generation: 2,
+            seat_seq: 11,
+            liquidity: 1,
+            payload_kind: KIND_ENGINE_EVENT,
+            resync: true,
+            replace_req_cl_ord_id: None,
+            payload: &payload,
+        };
+        let second = SeatEvent {
+            seat_id: 3,
+            epoch: 5,
+            generation: 2,
+            seat_seq: 12,
+            liquidity: 0,
+            payload_kind: KIND_ENGINE_EVENT,
+            resync: false,
+            replace_req_cl_ord_id: Some(client_order_id()),
+            payload: &payload,
+        };
+        let mut body = Vec::new();
+        append_seat_event_entry(&mut body, &first).expect("first entry");
+        append_seat_event_entry(&mut body, &second).expect("second entry");
+        let message = Egress::SeatEventBatch(SeatEventBatch {
+            seat_id: 3,
+            epoch: 5,
+            generation: 2,
+            count: 2,
+            entries: &body,
+        });
+        let bytes = message.encode().expect("encode");
+        let decoded = Egress::decode(&bytes).expect("decode");
+        let Egress::SeatEventBatch(batch) = decoded else {
+            panic!("expected a batch, got {decoded:?}");
+        };
+        assert_eq!(batch.seat_id, 3);
+        assert_eq!(batch.epoch, 5);
+        assert_eq!(batch.generation, 2);
+        let entries: Vec<SeatEvent<'_>> = batch.iter().map(|entry| entry.expect("entry")).collect();
+        assert_eq!(entries, vec![first, second]);
+    }
+
+    #[test]
+    fn a_batch_header_and_a_short_count_are_refused() {
+        let payload = event_payload();
+        let event = SeatEvent {
+            seat_id: 3,
+            epoch: 5,
+            generation: 2,
+            seat_seq: 11,
+            liquidity: 1,
+            payload_kind: KIND_ENGINE_EVENT,
+            resync: false,
+            replace_req_cl_ord_id: None,
+            payload: &payload,
+        };
+        let mut body = Vec::new();
+        append_seat_event_entry(&mut body, &event).expect("entry");
+        // One entry claimed, none present.
+        let empty = Egress::SeatEventBatch(SeatEventBatch {
+            seat_id: 3,
+            epoch: 5,
+            generation: 2,
+            count: 1,
+            entries: &[],
+        });
+        assert!(matches!(
+            Egress::decode(&empty.encode().expect("encode")),
+            Err(EnvelopeError::BadLength)
+        ));
+        // A count no entry could satisfy.
+        let too_many = Egress::SeatEventBatch(SeatEventBatch {
+            seat_id: 3,
+            epoch: 5,
+            generation: 2,
+            count: u32::MAX,
+            entries: &body,
+        });
+        assert!(matches!(
+            Egress::decode(&too_many.encode().expect("encode")),
+            Err(EnvelopeError::BadLength)
+        ));
+        // Zero entries is not a batch.
+        let zero = Egress::SeatEventBatch(SeatEventBatch {
+            seat_id: 3,
+            epoch: 5,
+            generation: 2,
+            count: 0,
+            entries: &body,
+        });
+        assert!(matches!(zero.encode(), Err(EnvelopeError::BadLength)));
     }
 
     #[test]

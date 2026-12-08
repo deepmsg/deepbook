@@ -1190,6 +1190,29 @@ impl SeatClusterEngine {
                         payload: message.payload.to_vec(),
                     }));
                 }
+                Ok(Egress::SeatEventBatch(batch)) => {
+                    for event in batch.iter() {
+                        match event {
+                            Ok(message) => {
+                                self.decoded.push_back(SeatEgress::Event(OwnedSeatEvent {
+                                    seat_id: message.seat_id,
+                                    epoch: message.epoch,
+                                    generation: message.generation,
+                                    seat_seq: message.seat_seq,
+                                    liquidity: message.liquidity,
+                                    payload_kind: message.payload_kind,
+                                    resync: message.resync,
+                                    replace_req_cl_ord_id: message.replace_req_cl_ord_id,
+                                    payload: message.payload.to_vec(),
+                                }))
+                            }
+                            Err(error) => {
+                                eprintln!("ouch-gateway: service egress batch: {error}");
+                                break;
+                            }
+                        }
+                    }
+                }
                 Ok(Egress::FenceEvicted(message)) => {
                     self.decoded.push_back(SeatEgress::Fenced(message));
                 }

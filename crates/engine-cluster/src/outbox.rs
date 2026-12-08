@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use deepbook_engine_core::ClientOrderId;
+use deepbook_engine_core::{ClientOrderId, MAX_ENCODED_EVENT_LEN};
 use deepbook_types::AccountId;
 
 use crate::envelope::{
@@ -79,6 +79,54 @@ impl fmt::Display for OutboxError {
 
 impl std::error::Error for OutboxError {}
 
+/// One outbound payload.
+///
+/// Engine events are bounded by [`MAX_ENCODED_EVENT_LEN`], so they live inline:
+/// an entry is allocated together with the ring it sits in and the apply
+/// thread makes no heap allocation per event. Anything larger (only a restored
+/// snapshot can produce it) spills to the heap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OutboxPayload {
+    Inline {
+        len: u8,
+        bytes: [u8; MAX_ENCODED_EVENT_LEN],
+    },
+    Heap(Vec<u8>),
+}
+
+impl OutboxPayload {
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= MAX_ENCODED_EVENT_LEN {
+            let mut inline = [0_u8; MAX_ENCODED_EVENT_LEN];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: u8::try_from(bytes.len()).expect("bounded by the inline size"),
+                bytes: inline,
+            }
+        } else {
+            Self::Heap(bytes.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(bytes) => bytes.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// One encoded outbound event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxEntry {
@@ -93,10 +141,16 @@ pub struct OutboxEntry {
     /// The replace request's own id, only on an `ExecType::Replaced` report.
     pub replace_req_cl_ord_id: Option<ClientOrderId>,
     /// The `engine_core::wire` event, or the 18-byte malformed reject.
-    pub payload: Vec<u8>,
+    pub(crate) payload: OutboxPayload,
 }
 
 impl OutboxEntry {
+    /// The payload bytes.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        self.payload.as_slice()
+    }
+
     /// The bytes this entry contributes to [`SeatOutbox::buffered_bytes`].
     #[must_use]
     pub fn encoded_len(&self) -> usize {
@@ -410,7 +464,7 @@ impl SeatOutbox {
         liquidity: u8,
         resync: bool,
         replace_req_cl_ord_id: Option<ClientOrderId>,
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> u64 {
         let mut flags = 0_u8;
         if resync {
@@ -425,7 +479,7 @@ impl SeatOutbox {
             payload_kind: KIND_ENGINE_EVENT,
             flags,
             replace_req_cl_ord_id,
-            payload,
+            payload: OutboxPayload::from_slice(payload),
         })
     }
 
@@ -437,18 +491,18 @@ impl SeatOutbox {
         is_cancel_or_replace: bool,
         reason: u8,
     ) -> u64 {
-        let mut payload = Vec::with_capacity(MALFORMED_REJECT_LEN);
-        payload.extend_from_slice(&raw_cl_ord_id.to_le_bytes());
-        payload.extend_from_slice(&raw_orig_cl_ord_id.to_le_bytes());
-        payload.push(u8::from(is_cancel_or_replace));
-        payload.push(reason);
+        let mut payload = [0_u8; MALFORMED_REJECT_LEN];
+        payload[..8].copy_from_slice(&raw_cl_ord_id.to_le_bytes());
+        payload[8..16].copy_from_slice(&raw_orig_cl_ord_id.to_le_bytes());
+        payload[16] = u8::from(is_cancel_or_replace);
+        payload[17] = reason;
         self.push(OutboxEntry {
             seat_seq: self.next_seq,
             liquidity: 0,
             payload_kind: KIND_MALFORMED_REJECT,
             flags: 0,
             replace_req_cl_ord_id: None,
-            payload,
+            payload: OutboxPayload::from_slice(&payload),
         })
     }
 
@@ -562,8 +616,8 @@ mod tests {
         SeatOutbox::new(7, 11)
     }
 
-    fn event(byte: u8) -> Vec<u8> {
-        vec![byte; 106]
+    fn event(byte: u8) -> [u8; 106] {
+        [byte; 106]
     }
 
     fn client_order_id() -> ClientOrderId {
@@ -584,9 +638,9 @@ mod tests {
     #[test]
     fn replay_window_and_gap_detection() {
         let mut seat = seat();
-        seat.push_engine_event(0, false, None, event(1));
-        seat.push_engine_event(1, false, None, event(2));
-        seat.push_engine_event(2, false, Some(client_order_id()), event(3));
+        seat.push_engine_event(0, false, None, &event(1));
+        seat.push_engine_event(1, false, None, &event(2));
+        seat.push_engine_event(2, false, Some(client_order_id()), &event(3));
         seat.ack(2);
         assert_eq!(seat.acked_seq(), 2);
         assert_eq!(seat.oldest_available_seq(), 3);
@@ -600,8 +654,8 @@ mod tests {
     #[test]
     fn ack_is_clamped_and_idempotent() {
         let mut seat = seat();
-        seat.push_engine_event(0, false, None, event(1));
-        seat.push_engine_event(0, false, None, event(2));
+        seat.push_engine_event(0, false, None, &event(1));
+        seat.push_engine_event(0, false, None, &event(2));
         assert_eq!(seat.ack(u64::MAX), 2);
         assert_eq!(seat.acked_seq(), 2);
         assert_eq!(seat.entry_count(), 0);
@@ -613,8 +667,8 @@ mod tests {
     #[test]
     fn overflow_then_resync_clears_and_rotates() {
         let mut seat = seat();
-        seat.push_engine_event(0, false, None, event(1));
-        seat.push_engine_event(0, false, None, event(2));
+        seat.push_engine_event(0, false, None, &event(1));
+        seat.push_engine_event(0, false, None, &event(2));
         seat.overflow();
         assert!(seat.overflowed());
         assert_eq!(seat.entry_count(), 0);
@@ -636,7 +690,7 @@ mod tests {
         let mut seat = seat();
         seat.begin_resync();
         for _ in 0..4096 {
-            seat.push_engine_event(0, true, None, event(0));
+            seat.push_engine_event(0, true, None, &event(0));
         }
         assert!(!seat.over_capacity());
         assert_eq!(seat.entry_count(), 4096);
@@ -645,10 +699,10 @@ mod tests {
     #[test]
     fn pushes_after_overflow_advance_the_sequence_only() {
         let mut seat = seat();
-        seat.push_engine_event(0, false, None, event(1));
+        seat.push_engine_event(0, false, None, &event(1));
         seat.overflow();
         let next = seat.next_seq();
-        seat.push_engine_event(0, false, None, event(2));
+        seat.push_engine_event(0, false, None, &event(2));
         seat.push_malformed_reject(0, 0, false, 101);
         assert_eq!(seat.next_seq(), next + 2);
         assert_eq!(seat.entry_count(), 0);
@@ -660,8 +714,8 @@ mod tests {
     fn snapshot_round_trips() {
         let mut seat = seat();
         seat.set_epoch(9);
-        seat.push_engine_event(0, false, None, event(1));
-        seat.push_engine_event(2, true, Some(client_order_id()), event(2));
+        seat.push_engine_event(0, false, None, &event(1));
+        seat.push_engine_event(2, true, Some(client_order_id()), &event(2));
         seat.push_malformed_reject(0, 5, true, 101);
         seat.ack(1);
         let snapshot = seat.snapshot();
@@ -671,7 +725,7 @@ mod tests {
     #[test]
     fn invalid_snapshots_are_refused() {
         let mut seat = seat();
-        seat.push_engine_event(0, false, None, event(1));
+        seat.push_engine_event(0, false, None, &event(1));
         let mut snapshot = seat.snapshot();
         snapshot.entries[0].seat_seq = 2;
         assert_eq!(
@@ -692,7 +746,7 @@ mod tests {
             payload_kind: KIND_ENGINE_EVENT,
             flags: 0,
             replace_req_cl_ord_id: None,
-            payload: event(0),
+            payload: OutboxPayload::from_slice(&event(0)),
         };
         assert_eq!(entry.validate(), Err(OutboxError::BadLiquidity(3)));
         entry.liquidity = 0;
@@ -707,17 +761,17 @@ mod tests {
             Err(OutboxError::BadFlags(FLAG_REPLACE_REQ))
         );
         entry.replace_req_cl_ord_id = Some(client_order_id());
-        entry.payload.clear();
+        entry.payload = OutboxPayload::from_slice(&[]);
         assert_eq!(entry.validate(), Err(OutboxError::EmptyPayload));
     }
 
     #[test]
     fn eviction_is_deterministic() {
         let mut small = SeatOutbox::new(2, 2);
-        small.push_engine_event(0, false, None, event(1));
+        small.push_engine_event(0, false, None, &event(1));
         let mut large = SeatOutbox::new(1, 1);
-        large.push_engine_event(0, false, None, event(1));
-        large.push_engine_event(0, false, None, event(2));
+        large.push_engine_event(0, false, None, &event(1));
+        large.push_engine_event(0, false, None, &event(2));
         let empty = SeatOutbox::new(3, 3);
         let seats = [small.clone(), large.clone()];
 

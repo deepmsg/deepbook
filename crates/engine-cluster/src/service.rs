@@ -13,7 +13,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use deepbook_engine_core::wire::{decode_command, encode_command, encode_event};
+use deepbook_engine_core::wire::{decode_command, encode_command, encode_event, encode_event_into};
 use deepbook_engine_core::{
     Command, Engine, EngineConfig, EngineSnapshot, Event, EventHeader, ExecType,
     ExecutionReportEvent, RestingOrderSummary,
@@ -31,7 +31,8 @@ use deepmsg_codec_cluster::close_reason::CloseReason;
 
 use crate::envelope::{
     AckSeat, BindRejected, BindSeat, Egress, FenceEvicted, Ingress, RejectMalformed, SeatBound,
-    SeatCommand, SeatEvent, UnbindSeat, bind_reject_reason, fence_reason,
+    SeatCommand, SeatEvent, SeatEventBatch, UnbindSeat, append_seat_event_entry,
+    bind_reject_reason, fence_reason,
 };
 use crate::metrics::{BookShape, EngineMetrics};
 use crate::obs;
@@ -154,6 +155,29 @@ pub struct EngineService {
     /// `apply` answers with is still made per call; only the callback path
     /// reuses this one.
     scratch_events: Vec<Event>,
+    /// The event encoder's buffer, reused across events.
+    ///
+    /// `wire::encode_event` used to make a `Vec` per event; the outbox now
+    /// stores the payload inline, so this buffer is the only encode scratch
+    /// the apply thread needs.
+    encode_scratch: Vec<u8>,
+    /// The `order_id -> liquidity` map of one command's trades.
+    ///
+    /// Cleared (not dropped) between commands: a fresh map per command would
+    /// allocate on the apply thread, and a linear scan would be quadratic for
+    /// a market order that sweeps many makers.
+    liquidity_scratch: HashMap<OrderId, u8>,
+    /// The seat egress frame, reused across offers.
+    egress_scratch: Vec<u8>,
+    /// The seat id list `flush_seats` walks, reused across calls.
+    seat_ids_scratch: Vec<u16>,
+    /// Whether seat events are offered as one batched frame per seat.
+    ///
+    /// Off by default: the gateway and the engine ship together, and a batch
+    /// frame is a new egress kind the older gateway does not know.
+    egress_batch: bool,
+    /// The batched entry body, reused across offers.
+    egress_body_scratch: Vec<u8>,
     /// Whether this service is a replay mirror (the M8 sink).
     ///
     /// A replay still runs the engine and the market-data mirror, but it must
@@ -167,6 +191,12 @@ pub struct EngineService {
     /// cost of walking every level on every command.
     last_book_refresh: Instant,
 }
+
+/// The most bytes one batched seat frame carries. Aeron's MTU is 1408; the
+/// frame header and the shared seat fields are outside this body budget.
+const EGRESS_BATCH_BUDGET: usize = 1_200;
+/// The most entries one batched frame carries.
+const EGRESS_BATCH_MAX: u32 = 64;
 
 /// The most events queued for one cluster session. A gateway that stays
 /// back-pressured for this long is not consuming; dropping the oldest keeps
@@ -219,6 +249,12 @@ impl EngineService {
             expiry_scheduled: false,
             egress_retry_scheduled: false,
             scratch_events: Vec::new(),
+            encode_scratch: Vec::new(),
+            liquidity_scratch: HashMap::new(),
+            egress_scratch: Vec::new(),
+            seat_ids_scratch: Vec::new(),
+            egress_batch: false,
+            egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
             last_book_refresh: Instant::now(),
@@ -242,6 +278,13 @@ impl EngineService {
         }
         self.seat_registry = Some(registry);
         Ok(self)
+    }
+
+    /// Offer seat events in batches (the gateway must know the batch kind).
+    #[must_use]
+    pub fn with_egress_batch(mut self, enabled: bool) -> Self {
+        self.egress_batch = enabled;
+        self
     }
 
     /// A fresh engine that also publishes market data on `config.deepmsg`.
@@ -281,6 +324,12 @@ impl EngineService {
             expiry_scheduled: false,
             egress_retry_scheduled: false,
             scratch_events: Vec::new(),
+            encode_scratch: Vec::new(),
+            liquidity_scratch: HashMap::new(),
+            egress_scratch: Vec::new(),
+            seat_ids_scratch: Vec::new(),
+            egress_batch: false,
+            egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
             last_book_refresh: Instant::now(),
@@ -310,6 +359,12 @@ impl EngineService {
             expiry_scheduled: false,
             egress_retry_scheduled: false,
             scratch_events: Vec::new(),
+            encode_scratch: Vec::new(),
+            liquidity_scratch: HashMap::new(),
+            egress_scratch: Vec::new(),
+            seat_ids_scratch: Vec::new(),
+            egress_batch: false,
+            egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
             last_book_refresh: Instant::now(),
@@ -350,6 +405,12 @@ impl EngineService {
             expiry_scheduled: false,
             egress_retry_scheduled: false,
             scratch_events: Vec::new(),
+            encode_scratch: Vec::new(),
+            liquidity_scratch: HashMap::new(),
+            egress_scratch: Vec::new(),
+            seat_ids_scratch: Vec::new(),
+            egress_batch: false,
+            egress_body_scratch: Vec::new(),
             replaying: true,
             metrics: Arc::new(EngineMetrics::default()),
             last_book_refresh: Instant::now(),
@@ -406,6 +467,12 @@ impl EngineService {
             expiry_scheduled: false,
             egress_retry_scheduled: false,
             scratch_events: Vec::new(),
+            encode_scratch: Vec::new(),
+            liquidity_scratch: HashMap::new(),
+            egress_scratch: Vec::new(),
+            seat_ids_scratch: Vec::new(),
+            egress_batch: false,
+            egress_body_scratch: Vec::new(),
             replaying: true,
             metrics: Arc::new(EngineMetrics::default()),
             last_book_refresh: Instant::now(),
@@ -757,7 +824,7 @@ impl EngineService {
                         reason: None,
                     };
                     let bytes = encode_event(&Event::ExecutionReport(report));
-                    seat.push_engine_event(0, true, None, bytes);
+                    seat.push_engine_event(0, true, None, &bytes);
                     ordinal = ordinal.saturating_add(1);
                 }
                 replay_from
@@ -863,7 +930,10 @@ impl EngineService {
         if self.replaying {
             return;
         }
-        let mut liquidity: HashMap<OrderId, u8> = HashMap::new();
+        // Both buffers are reused across commands: a steady-state order must
+        // not allocate (see the allocation gate in `tests/allocations.rs`).
+        let mut liquidity = std::mem::take(&mut self.liquidity_scratch);
+        liquidity.clear();
         for event in events {
             if let Event::Trade(trade) = event {
                 liquidity.insert(trade.maker_order_id, 1);
@@ -874,8 +944,9 @@ impl EngineService {
             Some(Command::ReplaceOrder(replace)) => Some((replace.account, replace.cl_ord_id)),
             _ => None,
         };
+        let mut encode = std::mem::take(&mut self.encode_scratch);
         for event in events {
-            let (account, bytes, tag, request) = match event {
+            let (account, tag, request) = match event {
                 Event::ExecutionReport(report) => {
                     let tag = if report.exec_type == ExecType::Trade {
                         liquidity.get(&report.order_id).copied().unwrap_or(0)
@@ -889,18 +960,24 @@ impl EngineService {
                     } else {
                         None
                     };
-                    (report.account, encode_event(event), tag, request)
+                    encode_event_into(event, &mut encode);
+                    (report.account, tag, request)
                 }
-                Event::CancelReject(reject) => (reject.account, encode_event(event), 0, None),
+                Event::CancelReject(reject) => {
+                    encode_event_into(event, &mut encode);
+                    (reject.account, 0, None)
+                }
                 _ => continue,
             };
             let Some(seat_id) = self.seat_accounts.get(&account).copied() else {
                 continue;
             };
             if let Some(seat) = self.seats.get_mut(&seat_id) {
-                seat.push_engine_event(tag, false, request, bytes);
+                seat.push_engine_event(tag, false, request, &encode);
             }
         }
+        self.encode_scratch = encode;
+        self.liquidity_scratch = liquidity;
         self.enforce_outbox_limits();
     }
 
@@ -913,14 +990,7 @@ impl EngineService {
         {
             return;
         }
-        let effective = seat.ack(message.up_to_seq);
-        eprintln!(
-            "engine: seat {} ack {} -> {} acked {}",
-            message.seat_id,
-            message.up_to_seq,
-            effective,
-            seat.acked_seq()
-        );
+        let _ = seat.ack(message.up_to_seq);
     }
 
     fn reject_malformed(&mut self, session: SessionId, message: RejectMalformed) {
@@ -1187,14 +1257,20 @@ impl EngineService {
 
     /// Offer each bound seat's retained events from its `send_cursor`.
     fn flush_seats(&mut self, cluster: &mut Cluster<'_>) -> bool {
-        let seat_ids: Vec<u16> = self.seats.keys().copied().collect();
+        // Both the id list and the frame buffer are reused: this runs once per
+        // log entry, and a fresh `Vec` here would put an allocation on the
+        // apply thread for every order.
+        let mut seat_ids = std::mem::take(&mut self.seat_ids_scratch);
+        seat_ids.clear();
+        seat_ids.extend(self.seats.keys().copied());
+        let mut frame = std::mem::take(&mut self.egress_scratch);
         let mut flushed = true;
-        for seat_id in seat_ids {
+        for &seat_id in &seat_ids {
             let Some(session) = self.seat_sessions.get(&seat_id).copied() else {
                 continue;
             };
             loop {
-                let (next, frame) = {
+                let next = {
                     let Some(seat) = self.seats.get(&seat_id) else {
                         break;
                     };
@@ -1211,11 +1287,11 @@ impl EngineService {
                         payload_kind: entry.payload_kind,
                         resync: entry.is_resync(),
                         replace_req_cl_ord_id: entry.replace_req_cl_ord_id,
-                        payload: &entry.payload,
+                        payload: entry.payload(),
                     })
-                    .encode();
+                    .encode_into(&mut frame);
                     match encoded {
-                        Ok(frame) => (next, frame),
+                        Ok(()) => next,
                         Err(error) => {
                             eprintln!("engine: seat {seat_id} egress: {error}");
                             break;
@@ -1235,6 +1311,101 @@ impl EngineService {
                 }
             }
         }
+        self.seat_ids_scratch = seat_ids;
+        self.egress_scratch = frame;
+        flushed
+    }
+
+    /// Offer each seat's ready events as one batched frame (Phase 4).
+    ///
+    /// The entries are the same bytes a single `SeatEvent` carries; only the
+    /// per-offer overhead and the Aeron packet count change. A batch is
+    /// advanced only after the offer is accepted, so back-pressure retries the
+    /// same entries.
+    fn flush_seat_batches(&mut self, cluster: &mut Cluster<'_>) -> bool {
+        let mut seat_ids = std::mem::take(&mut self.seat_ids_scratch);
+        seat_ids.clear();
+        seat_ids.extend(self.seats.keys().copied());
+        let mut frame = std::mem::take(&mut self.egress_scratch);
+        let mut body = std::mem::take(&mut self.egress_body_scratch);
+        let mut flushed = true;
+        'seats: for &seat_id in &seat_ids {
+            let Some(session) = self.seat_sessions.get(&seat_id).copied() else {
+                continue;
+            };
+            loop {
+                body.clear();
+                let (count, last_seq, epoch, generation) = {
+                    let Some(seat) = self.seats.get(&seat_id) else {
+                        break;
+                    };
+                    let epoch = seat.epoch();
+                    let generation = seat.generation();
+                    let mut count = 0_u32;
+                    let mut last_seq = 0_u64;
+                    let mut next = seat.send_cursor().saturating_add(1);
+                    while let Some(entry) = seat.entry_at(next) {
+                        let before = body.len();
+                        let event = SeatEvent {
+                            seat_id,
+                            epoch,
+                            generation,
+                            seat_seq: entry.seat_seq,
+                            liquidity: entry.liquidity,
+                            payload_kind: entry.payload_kind,
+                            resync: entry.is_resync(),
+                            replace_req_cl_ord_id: entry.replace_req_cl_ord_id,
+                            payload: entry.payload(),
+                        };
+                        if let Err(error) = append_seat_event_entry(&mut body, &event) {
+                            eprintln!("engine: seat {seat_id} egress: {error}");
+                            break 'seats;
+                        }
+                        if count > 0 && body.len() > EGRESS_BATCH_BUDGET {
+                            body.truncate(before);
+                            break;
+                        }
+                        count += 1;
+                        last_seq = entry.seat_seq;
+                        next = next.saturating_add(1);
+                        if count == EGRESS_BATCH_MAX {
+                            break;
+                        }
+                    }
+                    (count, last_seq, epoch, generation)
+                };
+                if count == 0 {
+                    break;
+                }
+                frame.clear();
+                let encoded = Egress::SeatEventBatch(SeatEventBatch {
+                    seat_id,
+                    epoch,
+                    generation,
+                    count,
+                    entries: &body,
+                })
+                .encode_into(&mut frame);
+                if let Err(error) = encoded {
+                    eprintln!("engine: seat {seat_id} egress: {error}");
+                    break 'seats;
+                }
+                match offer_once(cluster, session, &frame) {
+                    OfferOutcome::Sent => {
+                        if let Some(seat) = self.seats.get_mut(&seat_id) {
+                            seat.advance_send_cursor(last_seq);
+                        }
+                    }
+                    OfferOutcome::BackPressured => {
+                        flushed = false;
+                        break;
+                    }
+                }
+            }
+        }
+        self.seat_ids_scratch = seat_ids;
+        self.egress_scratch = frame;
+        self.egress_body_scratch = body;
         flushed
     }
 
@@ -1244,7 +1415,11 @@ impl EngineService {
             return false;
         }
         let legacy = self.flush_legacy(cluster);
-        let seats = self.flush_seats(cluster);
+        let seats = if self.egress_batch {
+            self.flush_seat_batches(cluster)
+        } else {
+            self.flush_seats(cluster)
+        };
         legacy && seats
     }
 
@@ -1918,7 +2093,7 @@ mod tests {
     }
 
     fn report(entry: &crate::outbox::OutboxEntry) -> ExecutionReportEvent {
-        match decode_event(&entry.payload).expect("event") {
+        match decode_event(entry.payload()).expect("event") {
             Event::ExecutionReport(report) => report,
             other => panic!("expected an execution report, got {other:?}"),
         }
@@ -2101,9 +2276,9 @@ mod tests {
         let entry = seat.entries().next().expect("reject");
         assert_eq!(entry.payload_kind, crate::envelope::KIND_MALFORMED_REJECT);
         assert_eq!(entry.liquidity, 0);
-        assert_eq!(entry.payload.len(), 18);
-        assert_eq!(entry.payload[16], 1);
-        assert_eq!(entry.payload[17], 101);
+        assert_eq!(entry.payload().len(), 18);
+        assert_eq!(entry.payload()[16], 1);
+        assert_eq!(entry.payload()[17], 101);
     }
 
     #[test]

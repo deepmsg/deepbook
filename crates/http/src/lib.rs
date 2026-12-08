@@ -250,17 +250,54 @@ pub fn serve_metrics<F>(bind: SocketAddr, render: F) -> io::Result<JoinHandle<()
 where
     F: Fn() -> String + Send + 'static,
 {
+    serve_metrics_with(bind, render, || Ok(()))
+}
+
+/// Serve one `/metrics` page, running `on_start` on the serving thread first.
+///
+/// `on_start` is where a deployment pins the metrics thread to a core that is
+/// not the apply thread's. Its error is returned from this call, so a bad
+/// `deepbook.metrics.cpu` fails the container instead of leaving the thread
+/// silently unpinned.
+///
+/// # Errors
+///
+/// The address cannot be bound, the thread cannot be started, or `on_start`
+/// fails.
+pub fn serve_metrics_with<F, S>(
+    bind: SocketAddr,
+    render: F,
+    on_start: S,
+) -> io::Result<JoinHandle<()>>
+where
+    F: Fn() -> String + Send + 'static,
+    S: FnOnce() -> io::Result<()> + Send + 'static,
+{
     let listener = TcpListener::bind(bind)?;
-    std::thread::Builder::new()
+    let (ready, started) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+    let handle = std::thread::Builder::new()
         .name("deepbook-metrics".to_owned())
-        .spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else {
-                    continue;
-                };
-                let _ = serve_one(&mut stream, &render);
+        .spawn(move || match on_start() {
+            Ok(()) => {
+                let _ = ready.send(Ok(()));
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else {
+                        continue;
+                    };
+                    let _ = serve_one(&mut stream, &render);
+                }
             }
-        })
+            Err(error) => {
+                let _ = ready.send(Err(error));
+            }
+        })?;
+    match started.recv() {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(io::Error::other(
+            "the metrics thread stopped before it reported its start",
+        )),
+    }
 }
 
 fn serve_one(stream: &mut TcpStream, render: &impl Fn() -> String) -> io::Result<()> {

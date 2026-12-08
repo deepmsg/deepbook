@@ -48,7 +48,8 @@ run_bench_case() { # <suite-dir> <rate> <workload>
     cb_save_cmd "$out"
     case_samplers "$out" start
     "$HERE/bench.sh" --out "$out" --rate "$2" \
-        --samples "$(( $2 * 60 ))" --warmup "$(( $2 * 5 ))" --workload "$3"
+        --samples "$(( $2 * 60 ))" --warmup "$(( $2 * 5 ))" --workload "$3" \
+        --wipe-journals
     case_samplers "$out" stop
     "$HERE/collect.sh" case --out "$out"
 }
@@ -127,7 +128,7 @@ suite4() {
         case_samplers "$dir" start
         "$HERE/bench.sh" --out "$dir" --rate "$SUITE4_RATE" \
             --samples "$((SUITE4_RATE * 60))" --warmup "$((SUITE4_RATE * 5))" \
-            --workload crossing
+            --workload crossing --wipe-journals
         case_samplers "$dir" stop
         "$HERE/collect.sh" case --out "$dir"
         "$HERE/questdb.sh" counts >"$dir/questdb-counts.json" 2>&1 || true
@@ -169,7 +170,7 @@ suite5() {
     mkdir -p "$dir"
     cb_save_cmd "$dir"
     "$HERE/bench.sh" --out "$dir" --rate 20000 --samples 600000 --warmup 40000 \
-        --workload crossing --timeout-ms 300000 &
+        --workload crossing --timeout-ms 300000 --wipe-journals &
     local bench_pid=$!
     sleep 10
     cb_run_cluster kill-leader >"$dir/kill-leader.txt" 2>&1 || true

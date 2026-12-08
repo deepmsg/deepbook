@@ -23,6 +23,7 @@ QTY=1
 SYMBOL=1
 TIMEOUT_MS=180000
 GATEWAY=
+WIPE_JOURNALS=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=$2; shift 2 ;;
@@ -35,6 +36,7 @@ while [ $# -gt 0 ]; do
         --symbol) SYMBOL=$2; shift 2 ;;
         --timeout-ms) TIMEOUT_MS=$2; shift 2 ;;
         --gateway) GATEWAY=$2; shift 2 ;;
+        --wipe-journals) WIPE_JOURNALS=1; shift ;;
         *) cb_die "bench: unknown option $1" ;;
     esac
 done
@@ -100,6 +102,12 @@ EOF
     cb_daemon "$CLIENT" "$script" "$log" "$CDIR/bench-w$w.pid"
 }
 
+if [ "$WIPE_JOURNALS" = 1 ]; then
+    # The seat journals are the gateways' resync log on the client's tmpfs;
+    # they grow with every order and are only rotated by a new generation.
+    # A cell that starts from a clean seat starts from a clean journal.
+    cb_ssh "$CLIENT" 'rm -rf /dev/shm/deepbook/seat_*'
+fi
 cb_note "ouch-bench total $RATE/s x $SAMPLES samples ($WORKLOAD) into $OUT"
 for w in "${WORKERS[@]}"; do install_worker "$w"; done
 

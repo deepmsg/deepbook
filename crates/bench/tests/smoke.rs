@@ -38,7 +38,9 @@ fn the_bench_measures_reports_over_a_real_socket() {
     // ★ A 3 s window left this test returning `completed = 0` on a loaded CI
     // runner: the gateway thread had not been scheduled for long enough to
     // serve the 220 orders. The window is the test's leeway, not a performance
-    // figure, so it is generous.
+    // figure, so it is generous. The client's drain grace below covers the
+    // same late start: it must outlast the gateway's window, or the client
+    // stops reading while the gateway is still starting.
     let handle = thread::spawn(move || {
         gateway
             .run_until(Instant::now() + Duration::from_secs(10))
@@ -51,6 +53,11 @@ fn the_bench_measures_reports_over_a_real_socket() {
         warmup: 20,
         rate_per_second: 5_000,
         timeout: Duration::from_secs(10),
+        // The default 5 s grace expired while the runner had not yet scheduled
+        // the gateway thread, and the test failed with `completed = 0`
+        // (2026-12-08, CI run 48087171116). Give the client the same leeway as
+        // the gateway's window instead of less than it.
+        drain_grace: Duration::from_secs(10),
         ..BenchConfig::default()
     };
     let report = run(&bench).expect("bench run");

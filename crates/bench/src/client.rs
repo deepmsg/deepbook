@@ -62,6 +62,12 @@ pub struct BenchConfig {
     pub warmup: u64,
     /// The whole run's deadline.
     pub timeout: Duration,
+    /// How long to keep reading after the last order is sent, waiting for the
+    /// outstanding reports.
+    ///
+    /// A real run wants this short; a test that runs beside whatever else the
+    /// runner is doing gives it more room.
+    pub drain_grace: Duration,
     /// Send a small resting/crossing book before the timed run, so the
     /// dashboard has depth and a trade tape.
     pub seed_book: bool,
@@ -83,6 +89,7 @@ impl Default for BenchConfig {
             samples: 100_000,
             warmup: 5_000,
             timeout: Duration::from_secs(60),
+            drain_grace: DRAIN_GRACE,
             seed_book: false,
         }
     }
@@ -291,7 +298,7 @@ pub fn run(config: &BenchConfig) -> Result<Report, ClientError> {
             if state.inflight.is_empty() {
                 break;
             }
-            let until_drain = *drain_until.get_or_insert(now + DRAIN_GRACE);
+            let until_drain = *drain_until.get_or_insert(now + config.drain_grace);
             if now >= until_drain {
                 break;
             }

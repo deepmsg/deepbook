@@ -48,7 +48,8 @@ run_bench_case() { # <suite-dir> <rate> <workload>
     cb_save_cmd "$out"
     case_samplers "$out" start
     "$HERE/bench.sh" --out "$out" --rate "$2" \
-        --samples "$(( $2 * 60 ))" --warmup "$(( $2 * 5 ))" --workload "$3"
+        --samples "$(( $2 * 60 ))" --warmup "$(( $2 * 5 ))" --workload "$3" \
+        --wipe-journals
     case_samplers "$out" stop
     "$HERE/collect.sh" case --out "$out"
 }
@@ -107,6 +108,9 @@ suite4() {
     mkdir -p "$out"
     "$HERE/questdb.sh" start
     "$HERE/questdb.sh" reset
+    # A fresh cluster starts its log at the beginning; a checkpoint left by an
+    # earlier run would make the sink resume past it and write nothing.
+    cb_ssh "$(cb_member_host "$CLUSTER_SINK_NODE")" "rm -rf '$CLUSTER_SINK_CHECKPOINT_DIR'"
     dpdk_bind
     cb_run_cluster up
     "$HERE/gateways.sh" start
@@ -124,7 +128,7 @@ suite4() {
         case_samplers "$dir" start
         "$HERE/bench.sh" --out "$dir" --rate "$SUITE4_RATE" \
             --samples "$((SUITE4_RATE * 60))" --warmup "$((SUITE4_RATE * 5))" \
-            --workload crossing
+            --workload crossing --wipe-journals
         case_samplers "$dir" stop
         "$HERE/collect.sh" case --out "$dir"
         "$HERE/questdb.sh" counts >"$dir/questdb-counts.json" 2>&1 || true
@@ -141,15 +145,32 @@ suite5() {
     # short image-liveness window the four-host rig measured at <6 s.
     export CLUSTER_APPOINTED_LEADER=
     export CLUSTER_IMAGE_LIVENESS=2s
+    # 2026-12-08 cloud cells: Rust failover measured 1.8-2.5 s with these
+    # timers (heartbeat 1 s / interval 100 ms / election 500 ms / status 50 ms).
+    export CLUSTER_HEARTBEAT=1s
+    export CLUSTER_LEADER_HEARTBEAT_INTERVAL=100ms
+    export CLUSTER_ELECTION_TIMEOUT=500ms
+    export CLUSTER_ELECTION_STATUS_INTERVAL=50ms
+    export CLUSTER_GATEWAY_NEW_LEADER_MS=5000
     dpdk_bind
-    cb_run_cluster up
+    local up_out leader sink_node
+    up_out=$(cb_run_cluster up 2>&1)
+    printf '%s\n' "$up_out"
+    leader=$(printf '%s\n' "$up_out" | sed -n 's/.*leader is member \([0-9][0-9]*\).*/\1/p' | tail -1)
+    [ -n "$leader" ] || { echo "suite5: no leader in run-cluster up output" >&2; return 1; }
+    # The sink reads its own member's local recording. The kill takes the
+    # initial leader's processes away, so the sink must sit on a follower,
+    # whichever member the election picked.
+    sink_node=$(( (leader + 1) % 3 ))
+    export CLUSTER_SINK_NODE=$sink_node
+    cb_note "suite5: initial leader member $leader, sink member $sink_node"
     "$HERE/gateways.sh" start
     "$HERE/sink.sh" start
     local dir=$RUN_DIR/suite5-failover
     mkdir -p "$dir"
     cb_save_cmd "$dir"
     "$HERE/bench.sh" --out "$dir" --rate 20000 --samples 600000 --warmup 40000 \
-        --workload crossing --timeout-ms 300000 &
+        --workload crossing --timeout-ms 300000 --wipe-journals &
     local bench_pid=$!
     sleep 10
     cb_run_cluster kill-leader >"$dir/kill-leader.txt" 2>&1 || true

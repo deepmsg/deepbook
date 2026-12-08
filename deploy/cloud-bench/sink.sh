@@ -35,6 +35,7 @@ common_args() {
         "-Ddeepbook.engine.symbol=1" \
         "-Ddeepbook.engine.max-orders=1048576" \
         "-Ddeepbook.engine.recent-window=1000000" \
+        "-Ddeepbook.risk.max-open-orders=4096" \
         "-Ddeepbook.risk.self-trade=none" \
         "-Ddeepbook.seats='$CLUSTER_SEATS_FILE'"
 }

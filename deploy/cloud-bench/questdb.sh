@@ -20,7 +20,7 @@ SCHEMA=$CLUSTER_DEEPBOOK_DIR/deploy/questdb/schema.sql
 QUERIES=$CLUSTER_DEEPBOOK_DIR/deploy/questdb/queries_tca.sql
 
 qdb() { # <command...>
-    cb_ssh "$JUMP" "JAVA_HOME='$JAVA_HOME_DIR' PATH='$JAVA_HOME_DIR/bin:\$PATH' \
+    cb_ssh "$JUMP" "JAVA_HOME='$JAVA_HOME_DIR' PATH='$JAVA_HOME_DIR/bin:/usr/local/bin:/usr/bin:/bin' \
         '$HOME_DIR/questdb.sh' $*"
 }
 
@@ -52,7 +52,7 @@ kill9() {
 }
 
 status() {
-    cb_ssh "$JUMP" "JAVA_HOME='$JAVA_HOME_DIR' PATH='$JAVA_HOME_DIR/bin:\$PATH' \
+    cb_ssh "$JUMP" "JAVA_HOME='$JAVA_HOME_DIR' PATH='$JAVA_HOME_DIR/bin:/usr/local/bin:/usr/bin:/bin' \
         '$HOME_DIR/questdb.sh' status -d '$DATA'" || true
     cb_ssh "$JUMP" "curl -sS -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:9000/'" || true
 }
@@ -72,10 +72,10 @@ exec_sql_file() { # <sql-file>
             *';'*)
                 tmp=$(mktemp)
                 printf '%s' "$statement" >"$tmp"
-                cb_scp_to "$tmp" "$JUMP" "$remote"
+                cb_scp_to "$tmp" "$JUMP" "$remote" </dev/null
                 rm -f "$tmp"
                 response=$(cb_ssh "$JUMP" "curl -sS -G 'http://127.0.0.1:9000/exec' \
-                    --data-urlencode 'query@$remote'")
+                    --data-urlencode 'query@$remote'" </dev/null)
                 printf '%s\n' "$response"
                 case "$response" in
                     *'"error"'*) return 1 ;;

@@ -152,6 +152,11 @@ struct EpollConnection {
     write_offset: usize,
     reading: bool,
     writing: bool,
+    /// The interest the kernel currently holds for this connection, as
+    /// `(readable, writable)`. `update_interest` skips the `epoll_ctl` when
+    /// the target matches: the gateway re-arms a read after every packet, and
+    /// the kernel interest usually did not change.
+    registered: Option<(bool, bool)>,
 }
 
 /// `mio`/epoll: readiness converted to completions.
@@ -195,17 +200,25 @@ impl EpollLoop {
     }
 
     fn update_interest(&mut self, id: u64) -> io::Result<()> {
-        let Some((reading, writing)) = self
-            .connections
-            .get(&id)
-            .map(|connection| (connection.reading, connection.writing))
-        else {
+        let Some((reading, writing, registered)) = self.connections.get(&id).map(|connection| {
+            (
+                connection.reading,
+                connection.writing,
+                connection.registered,
+            )
+        }) else {
             return Ok(());
         };
+        // With neither side armed, leave the kernel registration alone: it
+        // still holds the last interest, and `registered` says so.
         if !reading && !writing {
             return Ok(());
         }
-        let interest = match (reading, writing) {
+        let want = (reading, writing);
+        if registered == Some(want) {
+            return Ok(());
+        }
+        let interest = match want {
             (true, true) => Interest::READABLE | Interest::WRITABLE,
             (true, false) => Interest::READABLE,
             (false, true) => Interest::WRITABLE,
@@ -216,6 +229,7 @@ impl EpollLoop {
             self.poll
                 .registry()
                 .reregister(&mut connection.stream, token, interest)?;
+            connection.registered = Some(want);
         }
         Ok(())
     }
@@ -246,16 +260,68 @@ impl EventLoop for EpollLoop {
     }
 
     fn submit_write(&mut self, id: u64, bytes: &[u8]) -> io::Result<()> {
-        let Some(connection) = self.connections.get_mut(&id) else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no such connection",
-            ));
+        if bytes.is_empty() {
+            self.pending.push_back(Event::Written { id, result: Ok(0) });
+            return Ok(());
+        }
+        enum Outcome {
+            Done(usize),
+            Buffered,
+            Failed(io::Error),
+        }
+        let outcome = {
+            let Some(connection) = self.connections.get_mut(&id) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no such connection",
+                ));
+            };
+            if connection.writing || connection.write_offset < connection.write_buffer.len() {
+                // A previous write is still flushing; append behind it so the
+                // stream keeps its order.
+                connection.write_buffer.extend_from_slice(bytes);
+                connection.writing = true;
+                Outcome::Buffered
+            } else {
+                // Nothing buffered: write now instead of copying into the
+                // buffer, arming EPOLLOUT and waiting for the next poll turn.
+                // A short or blocked write falls back to the buffered path;
+                // `writing` must be set so the interest arms for writability.
+                connection.write_buffer.clear();
+                connection.write_offset = 0;
+                use std::io::Write;
+                match connection.stream.write(bytes) {
+                    Ok(written) if written == bytes.len() => Outcome::Done(written),
+                    Ok(written) => {
+                        connection.write_buffer.extend_from_slice(&bytes[written..]);
+                        connection.writing = true;
+                        Outcome::Done(written)
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            || error.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        connection.write_buffer.extend_from_slice(bytes);
+                        connection.writing = true;
+                        Outcome::Buffered
+                    }
+                    Err(error) => Outcome::Failed(error),
+                }
+            }
         };
-        connection.write_buffer.clear();
-        connection.write_buffer.extend_from_slice(bytes);
-        connection.write_offset = 0;
-        connection.writing = true;
+        match outcome {
+            // The gateway counts the bytes through `Written` and flushes the
+            // next chunk, so a completed fast-path write still reports.
+            Outcome::Done(written) => self.pending.push_back(Event::Written {
+                id,
+                result: Ok(written),
+            }),
+            Outcome::Buffered => {}
+            Outcome::Failed(error) => {
+                self.close(id);
+                return Err(error);
+            }
+        }
         self.update_interest(id)
     }
 
@@ -344,6 +410,8 @@ impl EpollLoop {
                             write_offset: 0,
                             reading: true,
                             writing: false,
+                            // `register` above armed READABLE.
+                            registered: Some((true, false)),
                         },
                     );
                     events.push(Event::Accepted { id, peer });
@@ -577,5 +645,59 @@ mod tests {
             io.read_data(id).is_empty(),
             "the closed connection kept its buffer"
         );
+    }
+
+    #[test]
+    fn epoll_a_buffered_write_keeps_the_next_one_behind_it() {
+        // A write larger than the socket will take falls back to the buffer;
+        // the next submit must append behind the remainder, not replace it.
+        let mut io =
+            open(BackendKind::Epoll, "127.0.0.1:0".parse().expect("address")).expect("open");
+        io.start_accept().expect("accept");
+        let address = io.local_addr().expect("address");
+        let mut client = TcpStream::connect(address).expect("connect");
+        client.set_nodelay(true).expect("nodelay");
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut id = None;
+        while std::time::Instant::now() < deadline && id.is_none() {
+            events.clear();
+            io.wait(Duration::from_millis(100), &mut events)
+                .expect("wait");
+            for event in &events {
+                if let Event::Accepted { id: accepted, .. } = event {
+                    id = Some(*accepted);
+                }
+            }
+        }
+        let id = id.expect("accepted");
+
+        let first = vec![0xa5_u8; 8 * 1024 * 1024];
+        let second = vec![0x5a_u8; 1024];
+        io.submit_write(id, &first).expect("first write");
+        io.submit_write(id, &second).expect("second write");
+
+        let mut received = Vec::new();
+        let mut chunk = vec![0_u8; 64 * 1024];
+        while received.len() < first.len() + second.len() && std::time::Instant::now() < deadline {
+            events.clear();
+            io.wait(Duration::from_millis(20), &mut events)
+                .expect("wait");
+            match client.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => received.extend_from_slice(&chunk[..count]),
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::TimedOut => {}
+                Err(error) => panic!("read: {error}"),
+            }
+        }
+        assert_eq!(first.len() + second.len(), received.len(), "short stream");
+        assert!(received[..first.len()].iter().all(|byte| *byte == 0xa5));
+        assert!(received[first.len()..].iter().all(|byte| *byte == 0x5a));
+        io.close(id);
     }
 }

@@ -14,7 +14,7 @@ use deepbook_engine_cluster::envelope::{
 };
 use deepbook_engine_core::{ClientOrderId, decode_event};
 use deepbook_ouch::ids::from_client_order_id;
-use deepbook_ouch::wire::{FrameError, Message, encode};
+use deepbook_ouch::wire::{FrameError, Message, encode_into};
 
 use crate::seat::config::SeatConfig;
 use crate::seat::journal::{SeatJournal, SeatJournalError};
@@ -324,6 +324,28 @@ impl SeatSession {
     /// [`SeatSessionError`] for a foreign epoch/generation, a gap, a corrupt
     /// payload, or a journal failure.
     pub fn on_event(&mut self, event: &SeatEvent<'_>) -> Result<EventOutcome, SeatSessionError> {
+        let mut frame = Vec::new();
+        match self.on_event_into(event, &mut frame)? {
+            Some(seat_seq) => Ok(EventOutcome::Frame { seat_seq, frame }),
+            None => Ok(EventOutcome::Duplicate),
+        }
+    }
+
+    /// Apply one outbox event, encoding its frame into `out`.
+    ///
+    /// Answers the event's `seat_seq` for an applied event, or `None` for a
+    /// duplicate. The caller reuses `out` across events, so the hot path does
+    /// not allocate a frame.
+    ///
+    /// # Errors
+    ///
+    /// [`SeatSessionError`] for a foreign epoch/generation, a gap, a corrupt
+    /// payload, or a journal failure.
+    pub fn on_event_into(
+        &mut self,
+        event: &SeatEvent<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<u64>, SeatSessionError> {
         if !self.bound {
             return Err(SeatSessionError::NotBound);
         }
@@ -346,7 +368,7 @@ impl SeatSession {
             });
         }
         if event.seat_seq <= self.last_applied_seq {
-            return Ok(EventOutcome::Duplicate);
+            return Ok(None);
         }
         if event.seat_seq != self.last_applied_seq.saturating_add(1) {
             return Err(SeatSessionError::Gap {
@@ -396,16 +418,13 @@ impl SeatSession {
             }
             other => return Err(SeatSessionError::UnsupportedPayloadKind(other)),
         };
-        let frame = encode(&message)?;
+        encode_into(&message, out)?;
         let journal = self.journal.as_mut().ok_or(SeatSessionError::NotBound)?;
-        journal.append(event.seat_seq, &frame)?;
+        journal.append(event.seat_seq, out)?;
         self.last_applied_seq = event.seat_seq;
         self.next_seq = self.next_seq.max(event.seat_seq.saturating_add(1));
         self.unacked = self.unacked.saturating_add(1);
-        Ok(EventOutcome::Frame {
-            seat_seq: event.seat_seq,
-            frame,
-        })
+        Ok(Some(event.seat_seq))
     }
 
     /// Resolve a client login against the current journal.

@@ -381,7 +381,24 @@ impl Message {
 ///
 /// [`FrameError::PayloadTooLarge`] if the payload does not fit the header.
 pub fn encode(message: &Message) -> Result<Vec<u8>, FrameError> {
-    let mut payload = Vec::with_capacity(72);
+    let mut out = Vec::with_capacity(HEADER_LEN + 72);
+    encode_into(message, &mut out)?;
+    Ok(out)
+}
+
+/// Encode one frame into `out`, reusing its capacity.
+///
+/// The first [`HEADER_LEN`] bytes are reserved, the payload is appended after
+/// them, and the header is written last: the caller's buffer never has to grow
+/// once it holds the largest frame.
+///
+/// # Errors
+///
+/// [`FrameError::PayloadTooLarge`] if the payload does not fit the header.
+pub fn encode_into(message: &Message, out: &mut Vec<u8>) -> Result<(), FrameError> {
+    out.clear();
+    out.extend_from_slice(&[0; HEADER_LEN]);
+    let mut payload = std::mem::take(out);
     match message {
         Message::LoginRequest {
             seat_id,
@@ -558,7 +575,22 @@ pub fn encode(message: &Message) -> Result<Vec<u8>, FrameError> {
             payload.extend_from_slice(&[0; 6]);
         }
     }
-    frame(message.kind(), payload)
+    let payload_len = payload.len() - HEADER_LEN;
+    if payload_len > MAX_PAYLOAD {
+        *out = payload;
+        out.clear();
+        return Err(FrameError::PayloadTooLarge(payload_len));
+    }
+    let Ok(length) = u16::try_from(payload_len) else {
+        *out = payload;
+        out.clear();
+        return Err(FrameError::PayloadTooLarge(payload_len));
+    };
+    payload[..2].copy_from_slice(&length.to_le_bytes());
+    payload[2] = message.kind();
+    payload[3] = VERSION;
+    *out = payload;
+    Ok(())
 }
 
 /// The total length of the frame at the start of `bytes`.
@@ -820,20 +852,6 @@ fn decode_payload(kind: u8, payload: &[u8]) -> Result<Message, FrameError> {
         }
         other => Err(FrameError::UnknownType(other)),
     }
-}
-
-fn frame(kind: u8, payload: Vec<u8>) -> Result<Vec<u8>, FrameError> {
-    if payload.len() > MAX_PAYLOAD {
-        return Err(FrameError::PayloadTooLarge(payload.len()));
-    }
-    let length =
-        u16::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLarge(payload.len()))?;
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
-    out.extend_from_slice(&length.to_le_bytes());
-    out.push(kind);
-    out.push(VERSION);
-    out.extend_from_slice(&payload);
-    Ok(out)
 }
 
 fn exact(payload: &[u8], expected: usize) -> Result<&[u8], FrameError> {

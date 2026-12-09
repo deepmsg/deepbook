@@ -1241,16 +1241,20 @@ impl EngineService {
     }
 
     /// Read the book's shape for the metrics page.
+    ///
+    /// `Engine::shape` walks the level iterators and allocates nothing; the
+    /// old `view()` built two `Vec<LevelView>`s, once a second under the
+    /// clock-driven refresh but every 4096 commands under the counted one.
     fn refresh_book_metrics(&mut self) {
         self.commands_since_book_refresh = 0;
-        let view = self.engine.view();
+        let shape = self.engine.shape();
         self.metrics.note_book(BookShape {
-            bid_levels: view.bids.len() as u64,
-            ask_levels: view.asks.len() as u64,
-            bid_qty: view.bids.iter().map(|level| level.qty).sum(),
-            ask_qty: view.asks.iter().map(|level| level.qty).sum(),
+            bid_levels: shape.bid_levels,
+            ask_levels: shape.ask_levels,
+            bid_qty: shape.bid_qty,
+            ask_qty: shape.ask_qty,
             hash: self.engine.book_hash(),
-            md_seq: i64::try_from(view.md_seq).unwrap_or(i64::MAX),
+            md_seq: i64::try_from(self.engine.md_seq()).unwrap_or(i64::MAX),
         });
     }
 

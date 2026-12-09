@@ -1009,14 +1009,31 @@ impl EngineService {
         if self.replaying {
             return;
         }
+        // Most commands produce at most one trade: keep that on the stack and
+        // fall back to the map only for a sweep. With two or more fills an id
+        // can repeat, and the map's last insert decides the tag, so its
+        // semantics are what the multi-trade path must preserve.
+        let mut first_trade = None;
+        let mut many_trades = false;
+        for event in events {
+            if let Event::Trade(trade) = event {
+                if first_trade.is_some() {
+                    many_trades = true;
+                    break;
+                }
+                first_trade = Some((trade.maker_order_id, trade.taker_order_id));
+            }
+        }
         // Both buffers are reused across commands: a steady-state order must
         // not allocate (see the allocation gate in `tests/allocations.rs`).
         let mut liquidity = std::mem::take(&mut self.liquidity_scratch);
         liquidity.clear();
-        for event in events {
-            if let Event::Trade(trade) = event {
-                liquidity.insert(trade.maker_order_id, 1);
-                liquidity.insert(trade.taker_order_id, 2);
+        if many_trades {
+            for event in events {
+                if let Event::Trade(trade) = event {
+                    liquidity.insert(trade.maker_order_id, 1);
+                    liquidity.insert(trade.taker_order_id, 2);
+                }
             }
         }
         let replace_req = match command {
@@ -1028,7 +1045,22 @@ impl EngineService {
             let (account, tag, request) = match event {
                 Event::ExecutionReport(report) => {
                     let tag = if report.exec_type == ExecType::Trade {
-                        liquidity.get(&report.order_id).copied().unwrap_or(0)
+                        if many_trades {
+                            liquidity.get(&report.order_id).copied().unwrap_or(0)
+                        } else if let Some((maker, taker)) = first_trade {
+                            // Taker first: for a single trade the old map
+                            // inserted the maker then the taker, so a shared
+                            // id would end as 2.
+                            if report.order_id == taker {
+                                2
+                            } else if report.order_id == maker {
+                                1
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
                     } else {
                         0
                     };
@@ -2057,6 +2089,20 @@ mod tests {
         })
     }
 
+    fn market(account: AccountId, id: &str, side: Side, qty: Qty) -> Command {
+        Command::NewOrder(NewOrder {
+            symbol: 1,
+            account,
+            cl_ord_id: cl(id),
+            side,
+            price: None,
+            qty,
+            ord_type: OrdType::Market,
+            time_in_force: TimeInForce::ImmediateOrCancel,
+            post_only: false,
+        })
+    }
+
     #[test]
     fn a_command_becomes_events() {
         let mut service = EngineService::new(config());
@@ -2366,6 +2412,46 @@ mod tests {
         service.overflow_seat(2);
         check(&service);
         assert_eq!(0, service.total_outbox_bytes);
+    }
+
+    #[test]
+    fn a_sweep_tags_every_fill_with_its_side() {
+        fn tags(service: &EngineService, seat_id: u16) -> Vec<u8> {
+            service
+                .seats
+                .get(&seat_id)
+                .expect("seat")
+                .entries()
+                .filter_map(|entry| {
+                    (report(entry).exec_type == ExecType::Trade).then_some(entry.liquidity)
+                })
+                .collect()
+        }
+
+        let mut service = EngineService::new(config());
+        bind(&mut service, 10, 1, 1, 0);
+        bind(&mut service, 11, 2, 2, 0);
+        seat_command(
+            &mut service,
+            10,
+            2,
+            1,
+            1,
+            &limit(1, "S1", Side::Sell, 100, 5),
+        );
+        seat_command(
+            &mut service,
+            10,
+            3,
+            1,
+            1,
+            &limit(1, "S2", Side::Sell, 100, 6),
+        );
+        seat_command(&mut service, 11, 4, 2, 1, &market(2, "B1", Side::Buy, 10));
+
+        // Two fills: both makers are `1`, both taker reports are `2`.
+        assert_eq!(vec![1, 1], tags(&service, 1));
+        assert_eq!(vec![2, 2], tags(&service, 2));
     }
 
     #[test]

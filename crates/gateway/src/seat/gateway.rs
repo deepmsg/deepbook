@@ -38,7 +38,7 @@ use crate::cluster::{ClusterEngineConfig, SeatClusterEngine, SeatEgress};
 use crate::metrics::GatewayMetrics;
 use crate::seat::config::{SeatProtocol, SeatRegistry};
 use crate::seat::journal::latest;
-use crate::seat::session::{EventOutcome, SeatSession};
+use crate::seat::session::SeatSession;
 
 /// One seat's outbound socket high-water mark.
 pub const MAX_OUTBOUND_BYTES: usize = 16 << 20;
@@ -216,6 +216,11 @@ pub struct SeatGateway {
     malformed: HashMap<u16, MalformedBudget>,
     /// The previous tick's cluster connectivity, for the loss transition.
     cluster_connected: bool,
+    /// The frame buffer one seat event is rendered into. Reused across
+    /// events so the report path does not allocate per frame.
+    scratch_frame: Vec<u8>,
+    /// The connection list `flush_all` walks, reused across turns.
+    flush_ids: Vec<u64>,
 }
 
 impl fmt::Debug for SeatGateway {
@@ -249,6 +254,8 @@ impl SeatGateway {
             owners: HashMap::new(),
             malformed: HashMap::new(),
             cluster_connected: true,
+            scratch_frame: Vec::new(),
+            flush_ids: Vec::new(),
         })
     }
 
@@ -808,6 +815,9 @@ impl SeatGateway {
         let Some(id) = self.owners.get(&event.seat_id).copied() else {
             return;
         };
+        // The session renders into this buffer; taking it keeps `self` free
+        // for the connection borrow below, and the capacity survives.
+        let mut frame = std::mem::take(&mut self.scratch_frame);
         let (ready, failed, reports) = {
             let Some(connection) = self.connections.get_mut(&id) else {
                 return;
@@ -815,9 +825,9 @@ impl SeatGateway {
             let Some(session) = connection.session.as_mut() else {
                 return;
             };
-            match session.on_event(&event.borrowed()) {
-                Ok(EventOutcome::Duplicate) => (false, false, 0_u64),
-                Ok(EventOutcome::Frame { frame, .. }) => {
+            match session.on_event_into(&event.borrowed(), &mut frame) {
+                Ok(None) => (false, false, 0_u64),
+                Ok(Some(_seat_seq)) => {
                     let mut reports = 0_u64;
                     if connection.state == ConnState::Live
                         || (connection.state == ConnState::CatchingUp && connection.accepted)
@@ -837,6 +847,7 @@ impl SeatGateway {
                 }
             }
         };
+        self.scratch_frame = frame;
         for _ in 0..reports {
             self.metrics.note_report();
         }
@@ -996,11 +1007,16 @@ impl SeatGateway {
     }
 
     fn flush_all(&mut self) {
-        let ids: Vec<u64> = self.connections.keys().copied().collect();
-        for id in ids {
+        // Take the list so `flush` can borrow the connections mutably; the
+        // buffer keeps its capacity across turns.
+        let mut ids = std::mem::take(&mut self.flush_ids);
+        ids.clear();
+        ids.extend(self.connections.keys().copied());
+        for id in ids.drain(..) {
             self.flush(id);
             self.close_if_flushed(id);
         }
+        self.flush_ids = ids;
         self.refresh_outbound_metrics();
     }
 
@@ -1019,22 +1035,36 @@ impl SeatGateway {
     }
 
     fn flush(&mut self, id: u64) {
-        let Some(connection) = self.connections.get_mut(&id) else {
-            return;
+        // Split the fields so the outbound chunk can be borrowed while the
+        // event loop takes the write: no `to_vec()` per flush.
+        let result = {
+            let Self {
+                event_loop,
+                connections,
+                metrics,
+                ..
+            } = self;
+            let Some(connection) = connections.get_mut(&id) else {
+                return;
+            };
+            if connection.writing || connection.outbound.pending() == 0 {
+                if connection.writing && connection.outbound.pending() > 0 {
+                    metrics.note_write_backpressure();
+                }
+                return;
+            }
+            let chunk = connection.outbound.next_chunk();
+            match event_loop.submit_write(id, chunk) {
+                Ok(()) => {
+                    connection.writing = true;
+                    None
+                }
+                Err(error) => Some(error),
+            }
         };
-        if connection.writing || connection.outbound.pending() == 0 {
-            if connection.writing && connection.outbound.pending() > 0 {
-                self.metrics.note_write_backpressure();
-            }
-            return;
-        }
-        let chunk = connection.outbound.next_chunk().to_vec();
-        match self.event_loop.submit_write(id, &chunk) {
-            Ok(()) => connection.writing = true,
-            Err(error) => {
-                eprintln!("ouch-gateway: write arm: {error}");
-                self.close(id, unbind_reasons::CLIENT_CLOSED);
-            }
+        if let Some(error) = result {
+            eprintln!("ouch-gateway: write arm: {error}");
+            self.close(id, unbind_reasons::CLIENT_CLOSED);
         }
     }
 

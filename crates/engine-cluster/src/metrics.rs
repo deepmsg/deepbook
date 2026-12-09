@@ -23,7 +23,7 @@ pub struct EngineMetrics {
     /// The log position of the last command applied.
     commit_position: AtomicI64,
     leader: AtomicBool,
-    /// The book's shape, refreshed at most once a second by the service.
+    /// The book's shape, refreshed periodically by the service.
     book_bid_levels: AtomicU64,
     book_ask_levels: AtomicU64,
     book_bid_qty: AtomicI64,

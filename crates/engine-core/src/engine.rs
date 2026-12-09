@@ -10,7 +10,7 @@ use deepbook_types::{
     AccountId, EMPTY_ORDER_ID, LogPos, OrderId, OrderState, Price, Qty, Seq, Side, SymbolId,
 };
 
-use crate::book::{Book, BookView, OrderHot, PriceLevel};
+use crate::book::{Book, BookShapeStats, BookView, OrderHot, PriceLevel};
 use crate::command::{
     CancelOrder, Command, NewOrder, OrdType, RejectReason, ReplaceOrder, TimeInForce,
 };
@@ -226,6 +226,12 @@ impl Engine {
     #[must_use]
     pub fn view(&self) -> BookView {
         self.book.view()
+    }
+
+    /// The book's level counts and total quantities, without a view.
+    #[must_use]
+    pub fn shape(&self) -> BookShapeStats {
+        self.book.shape()
     }
 
     /// The deterministic book hash.

@@ -166,6 +166,22 @@ pub struct BookView {
     pub md_seq: Seq,
 }
 
+/// The book's level counts and total quantities per side.
+///
+/// Unlike [`BookView`] this allocates nothing: the periodic metrics refresh
+/// walks the band's level iterators and drops the per-order detail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BookShapeStats {
+    /// Resting bid levels.
+    pub bid_levels: u64,
+    /// Total resting bid quantity.
+    pub bid_qty: Qty,
+    /// Resting ask levels.
+    pub ask_levels: u64,
+    /// Total resting ask quantity.
+    pub ask_qty: Qty,
+}
+
 /// The order slab and the two sides of the book.
 pub(crate) struct Book {
     pub symbol: SymbolId,
@@ -410,6 +426,21 @@ impl Book {
     pub fn next_md_seq(&mut self) -> Seq {
         self.md_seq += 1;
         self.md_seq
+    }
+
+    /// The level counts and total quantities per side, without a view.
+    #[must_use]
+    pub fn shape(&self) -> BookShapeStats {
+        let mut stats = BookShapeStats::default();
+        for (_, level) in self.levels_descending(Side::Buy) {
+            stats.bid_levels += 1;
+            stats.bid_qty = stats.bid_qty.saturating_add(level.total_qty);
+        }
+        for (_, level) in self.levels_ascending(Side::Sell) {
+            stats.ask_levels += 1;
+            stats.ask_qty = stats.ask_qty.saturating_add(level.total_qty);
+        }
+        stats
     }
 
     /// A deterministic view for tests and the differential oracle.

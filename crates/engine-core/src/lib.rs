@@ -31,7 +31,7 @@ pub mod risk;
 pub mod snapshot;
 pub mod wire;
 
-pub use book::{BookView, LevelView, OrderView};
+pub use book::{BookShapeStats, BookView, LevelView, OrderView};
 pub use command::{
     CancelOrder, Command, NewOrder, OrdType, RejectReason, ReplaceOrder, TimeInForce,
 };

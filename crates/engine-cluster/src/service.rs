@@ -11,7 +11,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use deepbook_engine_core::wire::{decode_command, encode_command, encode_event, encode_event_into};
 use deepbook_engine_core::{
@@ -133,6 +132,15 @@ pub struct EngineService {
     /// Which cluster session currently owns a seat. Transient: never
     /// snapshotted, and never allowed to influence deterministic state.
     seat_sessions: BTreeMap<u16, SessionId>,
+    /// The bytes retained across every seat outbox, kept incrementally so
+    /// `enforce_outbox_limits` usually compares one integer instead of
+    /// walking the seats on every command.
+    total_outbox_bytes: usize,
+    /// The seats whose outbox holds entries not yet offered to a session, in
+    /// first-marked order. `seat_dirty` is the membership flag, indexed by
+    /// `seat_id`, so marking is idempotent without a set allocation.
+    dirty_seats: Vec<u16>,
+    seat_dirty: Vec<bool>,
     /// Control egress (`SeatBound`, `BindRejected`, `FenceEvicted`) awaiting a
     /// free cluster egress ring. Seat events are not queued here; they live in
     /// the outbox and are offered from `send_cursor`.
@@ -186,10 +194,11 @@ pub struct EngineService {
     replaying: bool,
     /// The cumulative numbers the container's log tick reads.
     metrics: Arc<EngineMetrics>,
-    /// When the book's shape was last read for the metrics page. The book is
-    /// walked at most once a second: a scrape wants a recent shape, not the
-    /// cost of walking every level on every command.
-    last_book_refresh: Instant,
+    /// Commands applied since the book's shape was last read for the metrics
+    /// page. A scrape wants a recent shape, not the cost of walking every
+    /// level on every command; counting is two arithmetic ops where the old
+    /// clock read was `clock_gettime` on every order.
+    commands_since_book_refresh: u32,
 }
 
 /// The most bytes one batched seat frame carries. Aeron's MTU is 1408; the
@@ -227,8 +236,10 @@ const EGRESS_RETRY_STEP: i64 = 1;
 const DAY_NANOS: i64 = 86_400_000_000_000;
 /// How long to wait before retrying an expiry command the ingress refused.
 const EXPIRY_RETRY_NANOS: i64 = 1_000_000_000;
-/// How often the book's shape is read for the metrics page.
-const BOOK_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// How many commands may pass before the book's shape is read for the
+/// metrics page. The page reads at 1 Hz, so a bounded command count is as
+/// recent as a bounded interval and costs no clock read on the apply thread.
+const BOOK_REFRESH_COMMANDS: u32 = 4_096;
 
 impl EngineService {
     /// A fresh engine with the deployment configuration.
@@ -243,6 +254,9 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -257,7 +271,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         }
     }
 
@@ -318,6 +332,9 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -332,7 +349,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         })
     }
 
@@ -353,6 +370,9 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -367,7 +387,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         };
         service.install_seats(seats)?;
         Ok(service)
@@ -399,6 +419,9 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -413,7 +436,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: true,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         }
     }
 
@@ -461,6 +484,9 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -475,7 +501,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: true,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         };
         restored.install_seats(seats)?;
         Ok(restored)
@@ -575,9 +601,9 @@ impl EngineService {
 
     /// Decode and apply one command, appending its events to `events`.
     ///
-    /// Answers the index this command's events start at. A caller reusing the
-    /// buffer must continue from there: everything below it belongs to an
-    /// earlier command.
+    /// The legacy and replay paths enter here; the seat path has already
+    /// decoded the record to check the account, so it calls [`Self::apply_decoded`]
+    /// directly instead of decoding a second time.
     fn apply_into(
         &mut self,
         payload: &[u8],
@@ -585,8 +611,22 @@ impl EngineService {
         events: &mut Vec<Event>,
     ) -> Result<usize, ServiceError> {
         let command = decode_command(payload).map_err(ServiceError::Wire)?;
+        Ok(self.apply_decoded(&command, log_pos, events))
+    }
+
+    /// Apply one already-decoded command, appending its events to `events`.
+    ///
+    /// Answers the index this command's events start at. A caller reusing the
+    /// buffer must continue from there: everything below it belongs to an
+    /// earlier command.
+    fn apply_decoded(
+        &mut self,
+        command: &Command,
+        log_pos: LogPos,
+        events: &mut Vec<Event>,
+    ) -> usize {
         let start = events.len();
-        self.engine.on_command(&command, log_pos, events);
+        self.engine.on_command(command, log_pos, events);
         self.metrics.note_applied(log_pos);
         for event in &events[start..] {
             match event {
@@ -602,8 +642,8 @@ impl EngineService {
                 _ => {}
             }
         }
-        self.refresh_book_metrics(false);
-        Ok(start)
+        self.note_command_applied();
+        start
     }
 
     /// Replay the log's `SessionOpenEvent` for `session`.
@@ -693,7 +733,37 @@ impl EngineService {
             self.seat_accounts.insert(account_id, seat_id);
             self.seats.insert(seat_id, seat);
         }
+        self.total_outbox_bytes = total_buffered_bytes(self.seats.values());
+        self.dirty_seats.clear();
+        self.seat_dirty.clear();
+        let pending: Vec<u16> = self
+            .seats
+            .values()
+            .filter(|seat| seat.entry_count() > 0)
+            .map(SeatOutbox::seat_id)
+            .collect();
+        for seat_id in pending {
+            self.mark_seat_dirty(seat_id);
+        }
         Ok(())
+    }
+
+    /// Mark a seat as holding entries that have not been offered yet.
+    fn mark_seat_dirty(&mut self, seat_id: u16) {
+        let index = usize::from(seat_id);
+        if self.seat_dirty.len() <= index {
+            self.seat_dirty.resize(index + 1, false);
+        }
+        if !self.seat_dirty[index] {
+            self.seat_dirty[index] = true;
+            self.dirty_seats.push(seat_id);
+        }
+    }
+
+    fn clear_seat_dirty(&mut self, seat_id: u16) {
+        if let Some(dirty) = self.seat_dirty.get_mut(usize::from(seat_id)) {
+            *dirty = false;
+        }
     }
 
     /// Apply one service envelope (ADR 0012). Decode errors are logged and
@@ -786,11 +856,12 @@ impl EngineService {
         }
         let previous_session = self.seat_sessions.insert(message.seat_id, session);
 
-        let (epoch, generation, replay_from, next_seq) = {
+        let (epoch, generation, replay_from, next_seq, released, retained) = {
             let seat = self
                 .seats
                 .get_mut(&message.seat_id)
                 .expect("the seat was created above");
+            let released = seat.buffered_bytes();
             let epoch = seat.epoch().saturating_add(1);
             seat.set_epoch(epoch);
             let replay_from = if resync {
@@ -835,14 +906,28 @@ impl EngineService {
                 effective.saturating_add(1)
             };
             seat.set_send_cursor(replay_from.saturating_sub(1));
-            (epoch, seat.generation(), replay_from, seat.next_seq())
+            (
+                epoch,
+                seat.generation(),
+                replay_from,
+                seat.next_seq(),
+                released,
+                seat.buffered_bytes(),
+            )
         };
+        self.total_outbox_bytes = self
+            .total_outbox_bytes
+            .saturating_sub(released)
+            .saturating_add(retained);
+        if retained > 0 {
+            self.mark_seat_dirty(message.seat_id);
+        }
 
         // The resync batch can push the global budget over its cap; the
         // deterministic eviction may pick this seat. If it did (or the batch
         // alone exceeded the seat cap), the bind is answered with a fence, not
         // a `SeatBound` whose entries never existed.
-        self.enforce_outbox_limits();
+        self.enforce_outbox_limits(Some(message.seat_id));
         if self
             .seats
             .get(&message.seat_id)
@@ -909,13 +994,7 @@ impl EngineService {
             );
             return;
         }
-        let start = match self.apply_into(message.command, log_pos, events) {
-            Ok(start) => start,
-            Err(error) => {
-                eprintln!("engine: seat {} command: {error}", message.seat_id);
-                return;
-            }
-        };
+        let start = self.apply_decoded(&command, log_pos, events);
         let produced = &events[start..];
         if !self.replaying {
             self.advance_market_data(produced);
@@ -930,14 +1009,31 @@ impl EngineService {
         if self.replaying {
             return;
         }
+        // Most commands produce at most one trade: keep that on the stack and
+        // fall back to the map only for a sweep. With two or more fills an id
+        // can repeat, and the map's last insert decides the tag, so its
+        // semantics are what the multi-trade path must preserve.
+        let mut first_trade = None;
+        let mut many_trades = false;
+        for event in events {
+            if let Event::Trade(trade) = event {
+                if first_trade.is_some() {
+                    many_trades = true;
+                    break;
+                }
+                first_trade = Some((trade.maker_order_id, trade.taker_order_id));
+            }
+        }
         // Both buffers are reused across commands: a steady-state order must
         // not allocate (see the allocation gate in `tests/allocations.rs`).
         let mut liquidity = std::mem::take(&mut self.liquidity_scratch);
         liquidity.clear();
-        for event in events {
-            if let Event::Trade(trade) = event {
-                liquidity.insert(trade.maker_order_id, 1);
-                liquidity.insert(trade.taker_order_id, 2);
+        if many_trades {
+            for event in events {
+                if let Event::Trade(trade) = event {
+                    liquidity.insert(trade.maker_order_id, 1);
+                    liquidity.insert(trade.taker_order_id, 2);
+                }
             }
         }
         let replace_req = match command {
@@ -949,7 +1045,22 @@ impl EngineService {
             let (account, tag, request) = match event {
                 Event::ExecutionReport(report) => {
                     let tag = if report.exec_type == ExecType::Trade {
-                        liquidity.get(&report.order_id).copied().unwrap_or(0)
+                        if many_trades {
+                            liquidity.get(&report.order_id).copied().unwrap_or(0)
+                        } else if let Some((maker, taker)) = first_trade {
+                            // Taker first: for a single trade the old map
+                            // inserted the maker then the taker, so a shared
+                            // id would end as 2.
+                            if report.order_id == taker {
+                                2
+                            } else if report.order_id == maker {
+                                1
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
                     } else {
                         0
                     };
@@ -973,12 +1084,19 @@ impl EngineService {
                 continue;
             };
             if let Some(seat) = self.seats.get_mut(&seat_id) {
+                let before = seat.buffered_bytes();
                 seat.push_engine_event(tag, false, request, &encode);
+                let retained = seat.buffered_bytes();
+                self.total_outbox_bytes = self
+                    .total_outbox_bytes
+                    .saturating_sub(before)
+                    .saturating_add(retained);
+                self.mark_seat_dirty(seat_id);
+                self.enforce_outbox_limits(Some(seat_id));
             }
         }
         self.encode_scratch = encode;
         self.liquidity_scratch = liquidity;
-        self.enforce_outbox_limits();
     }
 
     fn ack_seat(&mut self, session: SessionId, message: AckSeat) {
@@ -990,7 +1108,10 @@ impl EngineService {
         {
             return;
         }
+        let before = seat.buffered_bytes();
         let _ = seat.ack(message.up_to_seq);
+        let retained = seat.buffered_bytes();
+        self.total_outbox_bytes = self.total_outbox_bytes.saturating_sub(before - retained);
     }
 
     fn reject_malformed(&mut self, session: SessionId, message: RejectMalformed) {
@@ -1003,14 +1124,21 @@ impl EngineService {
             return;
         }
         if let Some(seat) = self.seats.get_mut(&message.seat_id) {
+            let before = seat.buffered_bytes();
             seat.push_malformed_reject(
                 message.raw_cl_ord_id,
                 message.raw_orig_cl_ord_id,
                 message.is_cancel_or_replace,
                 message.reason,
             );
+            let retained = seat.buffered_bytes();
+            self.total_outbox_bytes = self
+                .total_outbox_bytes
+                .saturating_sub(before)
+                .saturating_add(retained);
         }
-        self.enforce_outbox_limits();
+        self.mark_seat_dirty(message.seat_id);
+        self.enforce_outbox_limits(Some(message.seat_id));
     }
 
     fn unbind_seat(&mut self, session: SessionId, message: UnbindSeat) {
@@ -1043,18 +1171,20 @@ impl EngineService {
     }
 
     /// Apply the per-seat and global outbox budgets (ADR 0012 §3.6).
-    fn enforce_outbox_limits(&mut self) {
-        self.note_outbox_metrics();
-        let over: Vec<u16> = self
-            .seats
-            .iter()
-            .filter(|(_, seat)| seat.over_capacity())
-            .map(|(id, _)| *id)
-            .collect();
-        for seat_id in over {
+    ///
+    /// The caller names the seat it just appended to, so the usual case is one
+    /// per-seat comparison and one global comparison. The eviction plan only
+    /// runs when the incremental total says the global cap was crossed.
+    fn enforce_outbox_limits(&mut self, touched_seat: Option<u16>) {
+        if let Some(seat_id) = touched_seat
+            && self
+                .seats
+                .get(&seat_id)
+                .is_some_and(SeatOutbox::over_capacity)
+        {
             self.overflow_seat(seat_id);
         }
-        if total_buffered_bytes(self.seats.values()) <= MAX_TOTAL_OUTBOX_BYTES {
+        if self.total_outbox_bytes <= MAX_TOTAL_OUTBOX_BYTES {
             return;
         }
         let victims = eviction_plan(self.seats.values(), MAX_TOTAL_OUTBOX_BYTES);
@@ -1065,7 +1195,7 @@ impl EngineService {
     }
 
     fn note_outbox_metrics(&self) {
-        let current = total_buffered_bytes(self.seats.values());
+        let current = self.total_outbox_bytes;
         let high_water = self
             .seats
             .values()
@@ -1080,12 +1210,14 @@ impl EngineService {
 
     fn overflow_seat(&mut self, seat_id: u16) {
         eprintln!("engine: seat {seat_id} outbox overflow");
-        let Some(epoch) = self.seats.get_mut(&seat_id).map(|seat| {
+        let Some((epoch, released)) = self.seats.get_mut(&seat_id).map(|seat| {
+            let released = seat.buffered_bytes();
             seat.overflow();
-            seat.epoch()
+            (seat.epoch(), released)
         }) else {
             return;
         };
+        self.total_outbox_bytes = self.total_outbox_bytes.saturating_sub(released);
         if let Some(session) = self.seat_sessions.remove(&seat_id) {
             self.queue_control(
                 session,
@@ -1098,20 +1230,31 @@ impl EngineService {
         }
     }
 
-    /// Read the book's shape for the metrics page, at most once a second.
-    fn refresh_book_metrics(&mut self, force: bool) {
-        if !force && self.last_book_refresh.elapsed() < BOOK_REFRESH_INTERVAL {
-            return;
+    /// Account one applied command and refresh the book's shape on the
+    /// command-count boundary.
+    fn note_command_applied(&mut self) {
+        self.commands_since_book_refresh += 1;
+        if self.commands_since_book_refresh >= BOOK_REFRESH_COMMANDS {
+            self.refresh_book_metrics();
+            self.note_outbox_metrics();
         }
-        self.last_book_refresh = Instant::now();
-        let view = self.engine.view();
+    }
+
+    /// Read the book's shape for the metrics page.
+    ///
+    /// `Engine::shape` walks the level iterators and allocates nothing; the
+    /// old `view()` built two `Vec<LevelView>`s, once a second under the
+    /// clock-driven refresh but every 4096 commands under the counted one.
+    fn refresh_book_metrics(&mut self) {
+        self.commands_since_book_refresh = 0;
+        let shape = self.engine.shape();
         self.metrics.note_book(BookShape {
-            bid_levels: view.bids.len() as u64,
-            ask_levels: view.asks.len() as u64,
-            bid_qty: view.bids.iter().map(|level| level.qty).sum(),
-            ask_qty: view.asks.iter().map(|level| level.qty).sum(),
+            bid_levels: shape.bid_levels,
+            ask_levels: shape.ask_levels,
+            bid_qty: shape.bid_qty,
+            ask_qty: shape.ask_qty,
             hash: self.engine.book_hash(),
-            md_seq: i64::try_from(view.md_seq).unwrap_or(i64::MAX),
+            md_seq: i64::try_from(self.engine.md_seq()).unwrap_or(i64::MAX),
         });
     }
 
@@ -1255,17 +1398,17 @@ impl EngineService {
         true
     }
 
-    /// Offer each bound seat's retained events from its `send_cursor`.
+    /// Offer each dirty seat's retained events from its `send_cursor`.
+    ///
+    /// A seat becomes dirty when an entry is appended or a bind retains
+    /// entries, so an idle seat costs nothing here. The list and the frame
+    /// buffer are reused: this runs once per log entry, and a fresh `Vec`
+    /// would allocate on the apply thread for every order.
     fn flush_seats(&mut self, cluster: &mut Cluster<'_>) -> bool {
-        // Both the id list and the frame buffer are reused: this runs once per
-        // log entry, and a fresh `Vec` here would put an allocation on the
-        // apply thread for every order.
-        let mut seat_ids = std::mem::take(&mut self.seat_ids_scratch);
-        seat_ids.clear();
-        seat_ids.extend(self.seats.keys().copied());
+        let mut dirty = std::mem::take(&mut self.dirty_seats);
         let mut frame = std::mem::take(&mut self.egress_scratch);
         let mut flushed = true;
-        for &seat_id in &seat_ids {
+        for &seat_id in &dirty {
             let Some(session) = self.seat_sessions.get(&seat_id).copied() else {
                 continue;
             };
@@ -1310,8 +1453,23 @@ impl EngineService {
                     }
                 }
             }
+            let drained = match self.seats.get(&seat_id) {
+                Some(seat) => seat
+                    .entry_at(seat.send_cursor().saturating_add(1))
+                    .is_none(),
+                None => true,
+            };
+            if drained {
+                self.clear_seat_dirty(seat_id);
+            }
         }
-        self.seat_ids_scratch = seat_ids;
+        dirty.retain(|seat_id| {
+            self.seat_dirty
+                .get(usize::from(*seat_id))
+                .copied()
+                .unwrap_or(false)
+        });
+        self.dirty_seats = dirty;
         self.egress_scratch = frame;
         flushed
     }
@@ -1533,7 +1691,7 @@ impl ClusteredService for EngineService {
         if !restored_from_snapshot {
             eprintln!("engine: no snapshot; the engine starts empty and replays the log");
         }
-        self.refresh_book_metrics(true);
+        self.refresh_book_metrics();
         obs::recover(
             restored_from_snapshot,
             if restored_from_snapshot {
@@ -1671,6 +1829,14 @@ impl ClusteredService for EngineService {
             EXPIRY_RETRY_TIMER => self.request_expiry(cluster, timestamp),
             EGRESS_RETRY_TIMER => self.egress_retry_scheduled = false,
             _ => {}
+        }
+        // The count-driven refresh only runs while commands do. A quiet book
+        // still gets a fresh shape when a timer fires; the egress-retry timer
+        // is excluded because a back-pressured ring can fire it on every tick,
+        // which is exactly when walking the book would add cost for nothing.
+        if correlation_id != EGRESS_RETRY_TIMER {
+            self.refresh_book_metrics();
+            self.note_outbox_metrics();
         }
         if !self.flush_egress(cluster) {
             self.schedule_egress_retry(cluster, timestamp);
@@ -1928,6 +2094,20 @@ mod tests {
         })
     }
 
+    fn market(account: AccountId, id: &str, side: Side, qty: Qty) -> Command {
+        Command::NewOrder(NewOrder {
+            symbol: 1,
+            account,
+            cl_ord_id: cl(id),
+            side,
+            price: None,
+            qty,
+            ord_type: OrdType::Market,
+            time_in_force: TimeInForce::ImmediateOrCancel,
+            post_only: false,
+        })
+    }
+
     #[test]
     fn a_command_becomes_events() {
         let mut service = EngineService::new(config());
@@ -1937,6 +2117,42 @@ mod tests {
         assert!(!events.is_empty());
         let bytes = encode_event(&events[0]);
         assert!(deepbook_engine_core::decode_event(&bytes).is_ok());
+    }
+
+    #[test]
+    fn a_decoded_command_applies_like_the_wire_path() {
+        let mut direct = EngineService::new(config());
+        let mut wired = EngineService::new(config());
+        let command = limit(1, "S1", Side::Sell, 100, 10);
+        let wire_events = wired
+            .apply(&encode_command(&command), 1)
+            .expect("wire apply");
+        let mut events = Vec::new();
+        let start = direct.apply_decoded(&command, 1, &mut events);
+        assert_eq!(0, start);
+        assert_eq!(wire_events, events);
+        assert_eq!(direct.book_hash(), wired.book_hash());
+    }
+
+    #[test]
+    fn the_book_metrics_refresh_on_a_command_count() {
+        let mut service = EngineService::new(config());
+        service
+            .apply(&encode_command(&limit(1, "S1", Side::Sell, 100, 10)), 1)
+            .expect("sell");
+        // One command does not walk the book for the metrics page.
+        assert_eq!(BookShape::default(), service.metrics.book());
+
+        let snapshot = encode_command(&Command::Snapshot);
+        for index in 0..BOOK_REFRESH_COMMANDS {
+            service
+                .apply(&snapshot, LogPos::from(index) + 2)
+                .expect("snapshot");
+        }
+        let book = service.metrics.book();
+        assert_eq!(1, book.ask_levels);
+        assert_eq!(10, book.ask_qty);
+        assert_eq!(service.book_hash(), book.hash);
     }
 
     #[test]
@@ -2097,6 +2313,150 @@ mod tests {
             Event::ExecutionReport(report) => report,
             other => panic!("expected an execution report, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_seats_with_unsent_entries_are_dirty() {
+        let mut service = EngineService::new(config());
+        bind(&mut service, 10, 1, 1, 0);
+        bind(&mut service, 11, 2, 2, 0);
+        assert!(service.dirty_seats.is_empty());
+
+        seat_command(
+            &mut service,
+            10,
+            2,
+            1,
+            1,
+            &limit(1, "S1", Side::Sell, 100, 10),
+        );
+        assert_eq!(vec![1], service.dirty_seats);
+        seat_command(
+            &mut service,
+            11,
+            3,
+            2,
+            1,
+            &limit(2, "B1", Side::Buy, 100, 4),
+        );
+        assert_eq!(vec![1, 2], service.dirty_seats);
+
+        // A second command for the same seat does not duplicate its mark.
+        seat_command(
+            &mut service,
+            10,
+            4,
+            1,
+            1,
+            &limit(1, "S2", Side::Sell, 101, 5),
+        );
+        assert_eq!(vec![1, 2], service.dirty_seats);
+    }
+
+    #[test]
+    fn the_outbox_total_stays_in_step_with_the_seats() {
+        fn check(service: &EngineService) {
+            assert_eq!(
+                total_buffered_bytes(service.seats.values()),
+                service.total_outbox_bytes
+            );
+        }
+
+        let mut service = EngineService::new(config());
+        check(&service);
+        bind(&mut service, 10, 1, 1, 0);
+        bind(&mut service, 11, 2, 2, 0);
+        check(&service);
+
+        seat_command(
+            &mut service,
+            10,
+            2,
+            1,
+            1,
+            &limit(1, "S1", Side::Sell, 100, 10),
+        );
+        check(&service);
+        seat_command(
+            &mut service,
+            11,
+            3,
+            2,
+            1,
+            &limit(2, "B1", Side::Buy, 100, 4),
+        );
+        check(&service);
+
+        handle(
+            &mut service,
+            10,
+            4,
+            Ingress::RejectMalformed(RejectMalformed {
+                seat_id: 1,
+                epoch: 1,
+                raw_cl_ord_id: 9,
+                raw_orig_cl_ord_id: 0,
+                is_cancel_or_replace: false,
+                reason: 101,
+            }),
+        );
+        check(&service);
+
+        handle(
+            &mut service,
+            10,
+            5,
+            Ingress::AckSeat(AckSeat {
+                seat_id: 1,
+                epoch: 1,
+                up_to_seq: u64::MAX,
+            }),
+        );
+        check(&service);
+
+        service.overflow_seat(2);
+        check(&service);
+        assert_eq!(0, service.total_outbox_bytes);
+    }
+
+    #[test]
+    fn a_sweep_tags_every_fill_with_its_side() {
+        fn tags(service: &EngineService, seat_id: u16) -> Vec<u8> {
+            service
+                .seats
+                .get(&seat_id)
+                .expect("seat")
+                .entries()
+                .filter_map(|entry| {
+                    (report(entry).exec_type == ExecType::Trade).then_some(entry.liquidity)
+                })
+                .collect()
+        }
+
+        let mut service = EngineService::new(config());
+        bind(&mut service, 10, 1, 1, 0);
+        bind(&mut service, 11, 2, 2, 0);
+        seat_command(
+            &mut service,
+            10,
+            2,
+            1,
+            1,
+            &limit(1, "S1", Side::Sell, 100, 5),
+        );
+        seat_command(
+            &mut service,
+            10,
+            3,
+            1,
+            1,
+            &limit(1, "S2", Side::Sell, 100, 6),
+        );
+        seat_command(&mut service, 11, 4, 2, 1, &market(2, "B1", Side::Buy, 10));
+
+        // Two fills: both makers are `1`, both taker reports are `2`.
+        assert_eq!(vec![1, 1], tags(&service, 1));
+        assert_eq!(vec![2, 2], tags(&service, 2));
     }
 
     #[test]

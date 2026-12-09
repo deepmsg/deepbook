@@ -12,9 +12,11 @@
 //! probe chain by shifting the following entries that need the hole, so the
 //! table has no tombstones and never rebuilds.
 //!
-//! The table is sized at twice the window, so it stays at or below half load;
-//! the keys and the remembered state are parallel arrays, so a probe only
-//! touches the 28-byte keys, and [`IdMap::new`] is the only allocation.
+//! The table is sized at twice the window, so it stays at or below half load.
+//! The keys (24 bytes, no `Option` tag) and the remembered state are parallel
+//! arrays, and occupancy lives in a side bitmap: a probe's empty-slot test
+//! reads the bitmap (L2-resident) instead of the key array. [`IdMap::new`] is
+//! the only allocation.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -229,18 +231,54 @@ impl Seen {
     }
 }
 
-type Key = (AccountId, ClientOrderId);
+/// A 24-byte map key: the account and the 20 padded client-order-id bytes.
+///
+/// The key carries no `Option` discriminator. Occupancy lives in a side
+/// bitmap, so every 20-byte value is representable — including a key whose
+/// first byte is zero, which `from_padded_bytes` at a deserialization point
+/// could produce without going through [`ClientOrderId::new`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawKey {
+    account: AccountId,
+    cl_ord_id: [u8; ClientOrderId::LENGTH],
+}
+
+impl RawKey {
+    /// The bytes of an unoccupied slot. Never compared: the bitmap decides
+    /// occupancy, not the key bytes.
+    const ZERO: Self = Self {
+        account: 0,
+        cl_ord_id: [0; ClientOrderId::LENGTH],
+    };
+
+    #[must_use]
+    const fn new(account: AccountId, cl_ord_id: ClientOrderId) -> Self {
+        Self {
+            account,
+            cl_ord_id: cl_ord_id.0,
+        }
+    }
+
+    #[must_use]
+    const fn client_order_id(self) -> ClientOrderId {
+        ClientOrderId::from_padded_bytes(self.cl_ord_id)
+    }
+}
 
 /// The bounded `(account, ClOrdID)` window.
 ///
-/// The keys and the remembered state live in parallel arrays. A probe only
-/// touches `keys`: an `Option<Key>` is 28 bytes, so two keys fit in a cache
-/// line, and the 64-byte `Seen` is read only after a hit. The old single
-/// `Slot` array paid that 64 bytes on every probe.
+/// The keys and the remembered state live in parallel arrays. A probe reads
+/// the occupancy bitmap first and the 24-byte key only when the slot is
+/// occupied; the 64-byte `Seen` is read only after a hit.
 pub struct IdMap {
-    keys: Vec<Option<Key>>,
+    keys: Vec<RawKey>,
+    /// Bit `i` set iff `keys[i]` is occupied. 2,097,152 slots need 256 KiB,
+    /// which stays in L2, so the empty-slot test does not touch the 48 MiB
+    /// key array.
+    occupied: Vec<u64>,
     seens: Vec<Seen>,
-    order: VecDeque<Key>,
+    order: VecDeque<RawKey>,
     len: usize,
     max_entries: usize,
 }
@@ -261,8 +299,10 @@ impl IdMap {
             .saturating_add(1)
             .saturating_mul(2)
             .next_power_of_two();
+        let occupied = vec![0_u64; slots_len.div_ceil(64)];
         Self {
-            keys: vec![None; slots_len],
+            keys: vec![RawKey::ZERO; slots_len],
+            occupied,
             seens: vec![Seen::default(); slots_len],
             order: VecDeque::with_capacity(capacity),
             len: 0,
@@ -285,8 +325,9 @@ impl IdMap {
     /// Look up a client order id.
     #[must_use]
     pub fn get(&self, account: AccountId, cl_ord_id: ClientOrderId) -> Option<Seen> {
-        let key = (account, cl_ord_id);
-        let (found, _) = probe(&self.keys, &key);
+        let key = RawKey::new(account, cl_ord_id);
+        let hash = hash(&key);
+        let (found, _) = probe(&self.keys, &self.occupied, &key, hash);
         found.map(|index| self.seens[index])
     }
 
@@ -299,27 +340,34 @@ impl IdMap {
         cl_ord_id: ClientOrderId,
         seen: Seen,
     ) -> Option<Seen> {
-        let key = (account, cl_ord_id);
-        let (found, _) = probe(&self.keys, &key);
+        let key = RawKey::new(account, cl_ord_id);
+        // One hash per insert: the failed probe, the eviction's re-probe and
+        // the insertion point all use it.
+        let hash = hash(&key);
+        let (found, index) = probe(&self.keys, &self.occupied, &key, hash);
         if let Some(index) = found {
             let previous = self.seens[index];
             self.seens[index] = seen;
             return Some(previous);
         }
 
-        if self.len >= self.max_entries {
+        // The eviction shifted keys into the hole, so the empty slot found
+        // above may have moved; probe again for the insertion point. The hash
+        // is unchanged. A table that is still filling keeps the first slot.
+        let index = if self.len >= self.max_entries {
             self.evict_oldest();
-        }
-
-        // The eviction shifted keys into the hole, so the empty slot for this
-        // key may have moved; probe again for the insertion point.
-        let (found, index) = probe(&self.keys, &key);
-        debug_assert!(found.is_none(), "a key just missed must not appear");
+            let (found, index) = probe(&self.keys, &self.occupied, &key, hash);
+            debug_assert!(found.is_none(), "a key just missed must not appear");
+            index
+        } else {
+            index
+        };
         debug_assert!(
-            self.keys[index].is_none(),
+            !is_occupied(&self.occupied, index),
             "the table must keep a free slot"
         );
-        self.keys[index] = Some(key);
+        self.keys[index] = key;
+        mark_occupied(&mut self.occupied, index);
         self.seens[index] = seen;
         self.len += 1;
         self.order.push_back(key);
@@ -328,8 +376,9 @@ impl IdMap {
 
     /// Replace the remembered state of an existing key.
     pub fn set(&mut self, account: AccountId, cl_ord_id: ClientOrderId, seen: Seen) -> bool {
-        let key = (account, cl_ord_id);
-        let (found, _) = probe(&self.keys, &key);
+        let key = RawKey::new(account, cl_ord_id);
+        let hash = hash(&key);
+        let (found, _) = probe(&self.keys, &self.occupied, &key, hash);
         if let Some(index) = found {
             self.seens[index] = seen;
             true
@@ -348,10 +397,11 @@ impl IdMap {
     pub fn snapshot(&self) -> Vec<SeenEntry> {
         self.order
             .iter()
-            .filter_map(|(account, cl_ord_id)| {
-                self.get(*account, *cl_ord_id).map(|seen| SeenEntry {
-                    account: *account,
-                    cl_ord_id: *cl_ord_id,
+            .filter_map(|key| {
+                let cl_ord_id = key.client_order_id();
+                self.get(key.account, cl_ord_id).map(|seen| SeenEntry {
+                    account: key.account,
+                    cl_ord_id,
                     seen,
                 })
             })
@@ -387,9 +437,10 @@ impl IdMap {
 
     fn evict_oldest(&mut self) {
         let key = self.order.pop_front().expect("order tracks every live key");
-        let (found, _) = probe(&self.keys, &key);
+        let hash = hash(&key);
+        let (found, _) = probe(&self.keys, &self.occupied, &key, hash);
         let index = found.expect("a key in order is in the table");
-        remove_at(&mut self.keys, &mut self.seens, index);
+        remove_at(&mut self.keys, &mut self.seens, &mut self.occupied, index);
         self.len -= 1;
     }
 }
@@ -401,16 +452,16 @@ impl IdMap {
 /// moves each following entry whose natural bucket lies on the path into the
 /// hole, so the chain stays contiguous and no tombstone is needed. The table
 /// is at most half full, so the scan always reaches an empty slot.
-fn remove_at(keys: &mut [Option<Key>], seens: &mut [Seen], index: usize) {
+fn remove_at(keys: &mut [RawKey], seens: &mut [Seen], occupied: &mut [u64], index: usize) {
     debug_assert_eq!(keys.len(), seens.len());
     let mask = keys.len() - 1;
     let mut hole = index;
     let mut next = (hole + 1) & mask;
     for _ in 0..keys.len() {
-        let Some(key) = keys[next] else {
+        if !is_occupied(occupied, next) {
             break;
-        };
-        let natural = hash(&key) & mask;
+        }
+        let natural = hash(&keys[next]) & mask;
         // Does the probe path from `natural` to `next` pass through `hole`?
         // When the path wraps past the end of the array, `hole` is on it
         // exactly when `natural <= hole && natural > next`.
@@ -422,22 +473,25 @@ fn remove_at(keys: &mut [Option<Key>], seens: &mut [Seen], index: usize) {
         if should_move {
             keys[hole] = keys[next];
             seens[hole] = seens[next];
+            mark_occupied(occupied, hole);
             hole = next;
         }
         next = (next + 1) & mask;
     }
-    keys[hole] = None;
+    mark_empty(occupied, hole);
+    keys[hole] = RawKey::ZERO;
     seens[hole] = Seen::default();
 }
 
-fn probe(keys: &[Option<Key>], key: &Key) -> (Option<usize>, usize) {
+fn probe(keys: &[RawKey], occupied: &[u64], key: &RawKey, hash: usize) -> (Option<usize>, usize) {
     let mask = keys.len() - 1;
-    let mut index = hash(key) & mask;
+    let mut index = hash & mask;
     for _ in 0..keys.len() {
-        match &keys[index] {
-            Some(existing) if existing == key => return (Some(index), index),
-            None => return (None, index),
-            _ => {}
+        if !is_occupied(occupied, index) {
+            return (None, index);
+        }
+        if keys[index] == *key {
+            return (Some(index), index);
         }
         index = (index + 1) & mask;
     }
@@ -445,28 +499,45 @@ fn probe(keys: &[Option<Key>], key: &Key) -> (Option<usize>, usize) {
     (None, 0)
 }
 
-fn hash(key: &Key) -> usize {
-    // FNV-1a; deterministic and no randomized hasher in the state.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in key.0.to_le_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for byte in key.1.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    // FNV-1a's low bits are weak, and the table masks exactly those
-    // (`hash & (len - 1)`). Sequential ids — `C-1`, `C-2`, or a day's
-    // numeric ClOrdIDs — then land in a handful of clusters, and a full
-    // window's probes walk them. One murmur-style finalizer mixes the high
-    // bits down, and it stays deterministic: every member hashes the same
-    // way.
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    hash ^= hash >> 33;
+#[inline(always)]
+fn is_occupied(occupied: &[u64], index: usize) -> bool {
+    (occupied[index >> 6] >> (index & 63)) & 1 != 0
+}
+
+#[inline(always)]
+fn mark_occupied(occupied: &mut [u64], index: usize) {
+    occupied[index >> 6] |= 1_u64 << (index & 63);
+}
+
+#[inline(always)]
+fn mark_empty(occupied: &mut [u64], index: usize) {
+    occupied[index >> 6] &= !(1_u64 << (index & 63));
+}
+
+/// Deterministic 64-bit mix of the 24 key bytes.
+///
+/// Three little-endian words (account low, then the id in two halves) run
+/// through three multiply/xor-shift rounds. It replaces a 24-byte serial
+/// FNV-1a (24 dependent multiplies plus a three-round finalizer) with eight
+/// dependent multiplies, and stays a pure function of the bytes: every member
+/// hashes the same way.
+#[inline(always)]
+fn hash(key: &RawKey) -> usize {
+    let mut head = [0_u8; 8];
+    head[..4].copy_from_slice(&key.account.to_le_bytes());
+    head[4..].copy_from_slice(&key.cl_ord_id[..4]);
+    let w0 = u64::from_le_bytes(head);
+    let w1 = u64::from_le_bytes(key.cl_ord_id[4..12].try_into().expect("eight bytes"));
+    let w2 = u64::from_le_bytes(key.cl_ord_id[12..20].try_into().expect("eight bytes"));
+
+    let mut hash = w0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    hash = (hash ^ w1).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ w2).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
     usize::try_from(hash).unwrap_or(usize::MAX)
 }
 
@@ -494,7 +565,7 @@ mod tests {
         let mut keys = Vec::with_capacity(count);
         for index in 0..1_000_000 {
             let id = cl(&format!("K{index:019}"));
-            if hash(&(1, id)) & mask == bucket {
+            if hash(&RawKey::new(1, id)) & mask == bucket {
                 keys.push(id);
                 if keys.len() == count {
                     return keys;
@@ -607,8 +678,8 @@ mod tests {
         let keys = keys_at_bucket(slots_len, 7, 2);
         assert!(map.insert(1, keys[0], seen(1, SeenState::Active)).is_none());
         assert!(map.insert(1, keys[1], seen(2, SeenState::Active)).is_none());
-        assert_eq!(Some((1, keys[0])), map.keys[7]);
-        assert_eq!(Some((1, keys[1])), map.keys[8]);
+        assert_eq!(RawKey::new(1, keys[0]), map.keys[7]);
+        assert_eq!(RawKey::new(1, keys[1]), map.keys[8]);
 
         // Fill the remaining six entries, then evict the first key.
         for index in 0..6 {
@@ -632,8 +703,8 @@ mod tests {
         let keys = keys_at_bucket(slots_len, slots_len - 1, 2);
         assert!(map.insert(1, keys[0], seen(1, SeenState::Active)).is_none());
         assert!(map.insert(1, keys[1], seen(2, SeenState::Active)).is_none());
-        assert_eq!(Some((1, keys[0])), map.keys[slots_len - 1]);
-        assert_eq!(Some((1, keys[1])), map.keys[0]);
+        assert_eq!(RawKey::new(1, keys[0]), map.keys[slots_len - 1]);
+        assert_eq!(RawKey::new(1, keys[1]), map.keys[0]);
 
         for index in 0..6 {
             map.insert(
@@ -716,5 +787,50 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, SnapshotError::Corrupt(_)));
+    }
+
+    #[test]
+    fn a_zero_first_byte_is_a_key_like_any_other() {
+        // `from_padded_bytes` bypasses `ClientOrderId::new` at four
+        // deserialization points. A snapshot or a malformed frame can
+        // therefore carry a zero first byte, and the map must not read that
+        // as "empty": occupancy is the side bitmap's job.
+        let zero = ClientOrderId::from_padded_bytes([0; ClientOrderId::LENGTH]);
+        let mut map = IdMap::new(8);
+        let first = seen(1, SeenState::Active);
+        assert!(map.insert(7, zero, first).is_none());
+        assert_eq!(Some(first), map.get(7, zero));
+        assert_eq!(1, map.len());
+
+        // A neighbour that differs only in its first byte hashes and probes
+        // independently.
+        let mut bytes = [0; ClientOrderId::LENGTH];
+        bytes[0] = 1;
+        let near = ClientOrderId::from_padded_bytes(bytes);
+        assert!(map.get(7, near).is_none());
+        assert!(map.insert(7, near, first).is_none());
+        assert_eq!(Some(first), map.get(7, near));
+        assert_eq!(Some(first), map.get(7, zero));
+    }
+
+    #[test]
+    fn the_occupancy_bitmap_matches_the_live_entries() {
+        let window = 64;
+        let mut map = IdMap::new(window);
+        for index in 0..1_000_u32 {
+            map.insert(
+                1,
+                cl(&format!("K{index:019}")),
+                seen(index, SeenState::Active),
+            );
+            let bits: u32 = map.occupied.iter().map(|word| word.count_ones()).sum();
+            assert_eq!(map.len() as u32, bits, "bitmap and live count diverge");
+        }
+        for key in &map.order {
+            let hash = hash(key);
+            let (found, _) = probe(&map.keys, &map.occupied, key, hash);
+            let index = found.expect("a live key is reachable");
+            assert!(is_occupied(&map.occupied, index));
+        }
     }
 }

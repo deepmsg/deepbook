@@ -1832,6 +1832,7 @@ impl ClusteredService for EngineService {
         // which is exactly when walking the book would add cost for nothing.
         if correlation_id != EGRESS_RETRY_TIMER {
             self.refresh_book_metrics();
+            self.note_outbox_metrics();
         }
         if !self.flush_egress(cluster) {
             self.schedule_egress_retry(cluster, timestamp);

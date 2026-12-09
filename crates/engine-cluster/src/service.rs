@@ -11,7 +11,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use deepbook_engine_core::wire::{decode_command, encode_command, encode_event, encode_event_into};
 use deepbook_engine_core::{
@@ -186,10 +185,11 @@ pub struct EngineService {
     replaying: bool,
     /// The cumulative numbers the container's log tick reads.
     metrics: Arc<EngineMetrics>,
-    /// When the book's shape was last read for the metrics page. The book is
-    /// walked at most once a second: a scrape wants a recent shape, not the
-    /// cost of walking every level on every command.
-    last_book_refresh: Instant,
+    /// Commands applied since the book's shape was last read for the metrics
+    /// page. A scrape wants a recent shape, not the cost of walking every
+    /// level on every command; counting is two arithmetic ops where the old
+    /// clock read was `clock_gettime` on every order.
+    commands_since_book_refresh: u32,
 }
 
 /// The most bytes one batched seat frame carries. Aeron's MTU is 1408; the
@@ -227,8 +227,10 @@ const EGRESS_RETRY_STEP: i64 = 1;
 const DAY_NANOS: i64 = 86_400_000_000_000;
 /// How long to wait before retrying an expiry command the ingress refused.
 const EXPIRY_RETRY_NANOS: i64 = 1_000_000_000;
-/// How often the book's shape is read for the metrics page.
-const BOOK_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// How many commands may pass before the book's shape is read for the
+/// metrics page. The page reads at 1 Hz, so a bounded command count is as
+/// recent as a bounded interval and costs no clock read on the apply thread.
+const BOOK_REFRESH_COMMANDS: u32 = 4_096;
 
 impl EngineService {
     /// A fresh engine with the deployment configuration.
@@ -257,7 +259,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         }
     }
 
@@ -332,7 +334,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         })
     }
 
@@ -367,7 +369,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: false,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         };
         service.install_seats(seats)?;
         Ok(service)
@@ -413,7 +415,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: true,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         }
     }
 
@@ -475,7 +477,7 @@ impl EngineService {
             egress_body_scratch: Vec::new(),
             replaying: true,
             metrics: Arc::new(EngineMetrics::default()),
-            last_book_refresh: Instant::now(),
+            commands_since_book_refresh: 0,
         };
         restored.install_seats(seats)?;
         Ok(restored)
@@ -616,7 +618,7 @@ impl EngineService {
                 _ => {}
             }
         }
-        self.refresh_book_metrics(false);
+        self.note_command_applied();
         start
     }
 
@@ -1106,12 +1108,18 @@ impl EngineService {
         }
     }
 
-    /// Read the book's shape for the metrics page, at most once a second.
-    fn refresh_book_metrics(&mut self, force: bool) {
-        if !force && self.last_book_refresh.elapsed() < BOOK_REFRESH_INTERVAL {
-            return;
+    /// Account one applied command and refresh the book's shape on the
+    /// command-count boundary.
+    fn note_command_applied(&mut self) {
+        self.commands_since_book_refresh += 1;
+        if self.commands_since_book_refresh >= BOOK_REFRESH_COMMANDS {
+            self.refresh_book_metrics();
         }
-        self.last_book_refresh = Instant::now();
+    }
+
+    /// Read the book's shape for the metrics page.
+    fn refresh_book_metrics(&mut self) {
+        self.commands_since_book_refresh = 0;
         let view = self.engine.view();
         self.metrics.note_book(BookShape {
             bid_levels: view.bids.len() as u64,
@@ -1541,7 +1549,7 @@ impl ClusteredService for EngineService {
         if !restored_from_snapshot {
             eprintln!("engine: no snapshot; the engine starts empty and replays the log");
         }
-        self.refresh_book_metrics(true);
+        self.refresh_book_metrics();
         obs::recover(
             restored_from_snapshot,
             if restored_from_snapshot {
@@ -1679,6 +1687,13 @@ impl ClusteredService for EngineService {
             EXPIRY_RETRY_TIMER => self.request_expiry(cluster, timestamp),
             EGRESS_RETRY_TIMER => self.egress_retry_scheduled = false,
             _ => {}
+        }
+        // The count-driven refresh only runs while commands do. A quiet book
+        // still gets a fresh shape when a timer fires; the egress-retry timer
+        // is excluded because a back-pressured ring can fire it on every tick,
+        // which is exactly when walking the book would add cost for nothing.
+        if correlation_id != EGRESS_RETRY_TIMER {
+            self.refresh_book_metrics();
         }
         if !self.flush_egress(cluster) {
             self.schedule_egress_retry(cluster, timestamp);
@@ -1960,6 +1975,27 @@ mod tests {
         assert_eq!(0, start);
         assert_eq!(wire_events, events);
         assert_eq!(direct.book_hash(), wired.book_hash());
+    }
+
+    #[test]
+    fn the_book_metrics_refresh_on_a_command_count() {
+        let mut service = EngineService::new(config());
+        service
+            .apply(&encode_command(&limit(1, "S1", Side::Sell, 100, 10)), 1)
+            .expect("sell");
+        // One command does not walk the book for the metrics page.
+        assert_eq!(BookShape::default(), service.metrics.book());
+
+        let snapshot = encode_command(&Command::Snapshot);
+        for index in 0..BOOK_REFRESH_COMMANDS {
+            service
+                .apply(&snapshot, LogPos::from(index) + 2)
+                .expect("snapshot");
+        }
+        let book = service.metrics.book();
+        assert_eq!(1, book.ask_levels);
+        assert_eq!(10, book.ask_qty);
+        assert_eq!(service.book_hash(), book.hash);
     }
 
     #[test]

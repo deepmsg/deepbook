@@ -132,6 +132,10 @@ pub struct EngineService {
     /// Which cluster session currently owns a seat. Transient: never
     /// snapshotted, and never allowed to influence deterministic state.
     seat_sessions: BTreeMap<u16, SessionId>,
+    /// The bytes retained across every seat outbox, kept incrementally so
+    /// `enforce_outbox_limits` usually compares one integer instead of
+    /// walking the seats on every command.
+    total_outbox_bytes: usize,
     /// Control egress (`SeatBound`, `BindRejected`, `FenceEvicted`) awaiting a
     /// free cluster egress ring. Seat events are not queued here; they live in
     /// the outbox and are offered from `send_cursor`.
@@ -245,6 +249,7 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -320,6 +325,7 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -355,6 +361,7 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -401,6 +408,7 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -463,6 +471,7 @@ impl EngineService {
             seats: BTreeMap::new(),
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
+            total_outbox_bytes: 0,
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -709,6 +718,7 @@ impl EngineService {
             self.seat_accounts.insert(account_id, seat_id);
             self.seats.insert(seat_id, seat);
         }
+        self.total_outbox_bytes = total_buffered_bytes(self.seats.values());
         Ok(())
     }
 
@@ -802,11 +812,12 @@ impl EngineService {
         }
         let previous_session = self.seat_sessions.insert(message.seat_id, session);
 
-        let (epoch, generation, replay_from, next_seq) = {
+        let (epoch, generation, replay_from, next_seq, released, retained) = {
             let seat = self
                 .seats
                 .get_mut(&message.seat_id)
                 .expect("the seat was created above");
+            let released = seat.buffered_bytes();
             let epoch = seat.epoch().saturating_add(1);
             seat.set_epoch(epoch);
             let replay_from = if resync {
@@ -851,14 +862,25 @@ impl EngineService {
                 effective.saturating_add(1)
             };
             seat.set_send_cursor(replay_from.saturating_sub(1));
-            (epoch, seat.generation(), replay_from, seat.next_seq())
+            (
+                epoch,
+                seat.generation(),
+                replay_from,
+                seat.next_seq(),
+                released,
+                seat.buffered_bytes(),
+            )
         };
+        self.total_outbox_bytes = self
+            .total_outbox_bytes
+            .saturating_sub(released)
+            .saturating_add(retained);
 
         // The resync batch can push the global budget over its cap; the
         // deterministic eviction may pick this seat. If it did (or the batch
         // alone exceeded the seat cap), the bind is answered with a fence, not
         // a `SeatBound` whose entries never existed.
-        self.enforce_outbox_limits();
+        self.enforce_outbox_limits(Some(message.seat_id));
         if self
             .seats
             .get(&message.seat_id)
@@ -983,12 +1005,18 @@ impl EngineService {
                 continue;
             };
             if let Some(seat) = self.seats.get_mut(&seat_id) {
+                let before = seat.buffered_bytes();
                 seat.push_engine_event(tag, false, request, &encode);
+                let retained = seat.buffered_bytes();
+                self.total_outbox_bytes = self
+                    .total_outbox_bytes
+                    .saturating_sub(before)
+                    .saturating_add(retained);
+                self.enforce_outbox_limits(Some(seat_id));
             }
         }
         self.encode_scratch = encode;
         self.liquidity_scratch = liquidity;
-        self.enforce_outbox_limits();
     }
 
     fn ack_seat(&mut self, session: SessionId, message: AckSeat) {
@@ -1000,7 +1028,10 @@ impl EngineService {
         {
             return;
         }
+        let before = seat.buffered_bytes();
         let _ = seat.ack(message.up_to_seq);
+        let retained = seat.buffered_bytes();
+        self.total_outbox_bytes = self.total_outbox_bytes.saturating_sub(before - retained);
     }
 
     fn reject_malformed(&mut self, session: SessionId, message: RejectMalformed) {
@@ -1013,14 +1044,20 @@ impl EngineService {
             return;
         }
         if let Some(seat) = self.seats.get_mut(&message.seat_id) {
+            let before = seat.buffered_bytes();
             seat.push_malformed_reject(
                 message.raw_cl_ord_id,
                 message.raw_orig_cl_ord_id,
                 message.is_cancel_or_replace,
                 message.reason,
             );
+            let retained = seat.buffered_bytes();
+            self.total_outbox_bytes = self
+                .total_outbox_bytes
+                .saturating_sub(before)
+                .saturating_add(retained);
         }
-        self.enforce_outbox_limits();
+        self.enforce_outbox_limits(Some(message.seat_id));
     }
 
     fn unbind_seat(&mut self, session: SessionId, message: UnbindSeat) {
@@ -1053,18 +1090,20 @@ impl EngineService {
     }
 
     /// Apply the per-seat and global outbox budgets (ADR 0012 §3.6).
-    fn enforce_outbox_limits(&mut self) {
-        self.note_outbox_metrics();
-        let over: Vec<u16> = self
-            .seats
-            .iter()
-            .filter(|(_, seat)| seat.over_capacity())
-            .map(|(id, _)| *id)
-            .collect();
-        for seat_id in over {
+    ///
+    /// The caller names the seat it just appended to, so the usual case is one
+    /// per-seat comparison and one global comparison. The eviction plan only
+    /// runs when the incremental total says the global cap was crossed.
+    fn enforce_outbox_limits(&mut self, touched_seat: Option<u16>) {
+        if let Some(seat_id) = touched_seat
+            && self
+                .seats
+                .get(&seat_id)
+                .is_some_and(SeatOutbox::over_capacity)
+        {
             self.overflow_seat(seat_id);
         }
-        if total_buffered_bytes(self.seats.values()) <= MAX_TOTAL_OUTBOX_BYTES {
+        if self.total_outbox_bytes <= MAX_TOTAL_OUTBOX_BYTES {
             return;
         }
         let victims = eviction_plan(self.seats.values(), MAX_TOTAL_OUTBOX_BYTES);
@@ -1075,7 +1114,7 @@ impl EngineService {
     }
 
     fn note_outbox_metrics(&self) {
-        let current = total_buffered_bytes(self.seats.values());
+        let current = self.total_outbox_bytes;
         let high_water = self
             .seats
             .values()
@@ -1090,12 +1129,14 @@ impl EngineService {
 
     fn overflow_seat(&mut self, seat_id: u16) {
         eprintln!("engine: seat {seat_id} outbox overflow");
-        let Some(epoch) = self.seats.get_mut(&seat_id).map(|seat| {
+        let Some((epoch, released)) = self.seats.get_mut(&seat_id).map(|seat| {
+            let released = seat.buffered_bytes();
             seat.overflow();
-            seat.epoch()
+            (seat.epoch(), released)
         }) else {
             return;
         };
+        self.total_outbox_bytes = self.total_outbox_bytes.saturating_sub(released);
         if let Some(session) = self.seat_sessions.remove(&seat_id) {
             self.queue_control(
                 session,
@@ -1114,6 +1155,7 @@ impl EngineService {
         self.commands_since_book_refresh += 1;
         if self.commands_since_book_refresh >= BOOK_REFRESH_COMMANDS {
             self.refresh_book_metrics();
+            self.note_outbox_metrics();
         }
     }
 
@@ -2156,6 +2198,72 @@ mod tests {
             Event::ExecutionReport(report) => report,
             other => panic!("expected an execution report, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_outbox_total_stays_in_step_with_the_seats() {
+        fn check(service: &EngineService) {
+            assert_eq!(
+                total_buffered_bytes(service.seats.values()),
+                service.total_outbox_bytes
+            );
+        }
+
+        let mut service = EngineService::new(config());
+        check(&service);
+        bind(&mut service, 10, 1, 1, 0);
+        bind(&mut service, 11, 2, 2, 0);
+        check(&service);
+
+        seat_command(
+            &mut service,
+            10,
+            2,
+            1,
+            1,
+            &limit(1, "S1", Side::Sell, 100, 10),
+        );
+        check(&service);
+        seat_command(
+            &mut service,
+            11,
+            3,
+            2,
+            1,
+            &limit(2, "B1", Side::Buy, 100, 4),
+        );
+        check(&service);
+
+        handle(
+            &mut service,
+            10,
+            4,
+            Ingress::RejectMalformed(RejectMalformed {
+                seat_id: 1,
+                epoch: 1,
+                raw_cl_ord_id: 9,
+                raw_orig_cl_ord_id: 0,
+                is_cancel_or_replace: false,
+                reason: 101,
+            }),
+        );
+        check(&service);
+
+        handle(
+            &mut service,
+            10,
+            5,
+            Ingress::AckSeat(AckSeat {
+                seat_id: 1,
+                epoch: 1,
+                up_to_seq: u64::MAX,
+            }),
+        );
+        check(&service);
+
+        service.overflow_seat(2);
+        check(&service);
+        assert_eq!(0, service.total_outbox_bytes);
     }
 
     #[test]

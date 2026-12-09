@@ -136,6 +136,11 @@ pub struct EngineService {
     /// `enforce_outbox_limits` usually compares one integer instead of
     /// walking the seats on every command.
     total_outbox_bytes: usize,
+    /// The seats whose outbox holds entries not yet offered to a session, in
+    /// first-marked order. `seat_dirty` is the membership flag, indexed by
+    /// `seat_id`, so marking is idempotent without a set allocation.
+    dirty_seats: Vec<u16>,
+    seat_dirty: Vec<bool>,
     /// Control egress (`SeatBound`, `BindRejected`, `FenceEvicted`) awaiting a
     /// free cluster egress ring. Seat events are not queued here; they live in
     /// the outbox and are offered from `send_cursor`.
@@ -250,6 +255,8 @@ impl EngineService {
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
             total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -326,6 +333,8 @@ impl EngineService {
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
             total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -362,6 +371,8 @@ impl EngineService {
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
             total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -409,6 +420,8 @@ impl EngineService {
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
             total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -472,6 +485,8 @@ impl EngineService {
             seat_accounts: BTreeMap::new(),
             seat_sessions: BTreeMap::new(),
             total_outbox_bytes: 0,
+            dirty_seats: Vec::new(),
+            seat_dirty: Vec::new(),
             control_egress: VecDeque::new(),
             seat_registry: None,
             sessions: Vec::new(),
@@ -719,7 +734,36 @@ impl EngineService {
             self.seats.insert(seat_id, seat);
         }
         self.total_outbox_bytes = total_buffered_bytes(self.seats.values());
+        self.dirty_seats.clear();
+        self.seat_dirty.clear();
+        let pending: Vec<u16> = self
+            .seats
+            .values()
+            .filter(|seat| seat.entry_count() > 0)
+            .map(SeatOutbox::seat_id)
+            .collect();
+        for seat_id in pending {
+            self.mark_seat_dirty(seat_id);
+        }
         Ok(())
+    }
+
+    /// Mark a seat as holding entries that have not been offered yet.
+    fn mark_seat_dirty(&mut self, seat_id: u16) {
+        let index = usize::from(seat_id);
+        if self.seat_dirty.len() <= index {
+            self.seat_dirty.resize(index + 1, false);
+        }
+        if !self.seat_dirty[index] {
+            self.seat_dirty[index] = true;
+            self.dirty_seats.push(seat_id);
+        }
+    }
+
+    fn clear_seat_dirty(&mut self, seat_id: u16) {
+        if let Some(dirty) = self.seat_dirty.get_mut(usize::from(seat_id)) {
+            *dirty = false;
+        }
     }
 
     /// Apply one service envelope (ADR 0012). Decode errors are logged and
@@ -875,6 +919,9 @@ impl EngineService {
             .total_outbox_bytes
             .saturating_sub(released)
             .saturating_add(retained);
+        if retained > 0 {
+            self.mark_seat_dirty(message.seat_id);
+        }
 
         // The resync batch can push the global budget over its cap; the
         // deterministic eviction may pick this seat. If it did (or the batch
@@ -1012,6 +1059,7 @@ impl EngineService {
                     .total_outbox_bytes
                     .saturating_sub(before)
                     .saturating_add(retained);
+                self.mark_seat_dirty(seat_id);
                 self.enforce_outbox_limits(Some(seat_id));
             }
         }
@@ -1057,6 +1105,7 @@ impl EngineService {
                 .saturating_sub(before)
                 .saturating_add(retained);
         }
+        self.mark_seat_dirty(message.seat_id);
         self.enforce_outbox_limits(Some(message.seat_id));
     }
 
@@ -1313,17 +1362,17 @@ impl EngineService {
         true
     }
 
-    /// Offer each bound seat's retained events from its `send_cursor`.
+    /// Offer each dirty seat's retained events from its `send_cursor`.
+    ///
+    /// A seat becomes dirty when an entry is appended or a bind retains
+    /// entries, so an idle seat costs nothing here. The list and the frame
+    /// buffer are reused: this runs once per log entry, and a fresh `Vec`
+    /// would allocate on the apply thread for every order.
     fn flush_seats(&mut self, cluster: &mut Cluster<'_>) -> bool {
-        // Both the id list and the frame buffer are reused: this runs once per
-        // log entry, and a fresh `Vec` here would put an allocation on the
-        // apply thread for every order.
-        let mut seat_ids = std::mem::take(&mut self.seat_ids_scratch);
-        seat_ids.clear();
-        seat_ids.extend(self.seats.keys().copied());
+        let mut dirty = std::mem::take(&mut self.dirty_seats);
         let mut frame = std::mem::take(&mut self.egress_scratch);
         let mut flushed = true;
-        for &seat_id in &seat_ids {
+        for &seat_id in &dirty {
             let Some(session) = self.seat_sessions.get(&seat_id).copied() else {
                 continue;
             };
@@ -1368,8 +1417,23 @@ impl EngineService {
                     }
                 }
             }
+            let drained = match self.seats.get(&seat_id) {
+                Some(seat) => seat
+                    .entry_at(seat.send_cursor().saturating_add(1))
+                    .is_none(),
+                None => true,
+            };
+            if drained {
+                self.clear_seat_dirty(seat_id);
+            }
         }
-        self.seat_ids_scratch = seat_ids;
+        dirty.retain(|seat_id| {
+            self.seat_dirty
+                .get(usize::from(*seat_id))
+                .copied()
+                .unwrap_or(false)
+        });
+        self.dirty_seats = dirty;
         self.egress_scratch = frame;
         flushed
     }
@@ -2198,6 +2262,44 @@ mod tests {
             Event::ExecutionReport(report) => report,
             other => panic!("expected an execution report, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_seats_with_unsent_entries_are_dirty() {
+        let mut service = EngineService::new(config());
+        bind(&mut service, 10, 1, 1, 0);
+        bind(&mut service, 11, 2, 2, 0);
+        assert!(service.dirty_seats.is_empty());
+
+        seat_command(
+            &mut service,
+            10,
+            2,
+            1,
+            1,
+            &limit(1, "S1", Side::Sell, 100, 10),
+        );
+        assert_eq!(vec![1], service.dirty_seats);
+        seat_command(
+            &mut service,
+            11,
+            3,
+            2,
+            1,
+            &limit(2, "B1", Side::Buy, 100, 4),
+        );
+        assert_eq!(vec![1, 2], service.dirty_seats);
+
+        // A second command for the same seat does not duplicate its mark.
+        seat_command(
+            &mut service,
+            10,
+            4,
+            1,
+            1,
+            &limit(1, "S2", Side::Sell, 101, 5),
+        );
+        assert_eq!(vec![1, 2], service.dirty_seats);
     }
 
     #[test]

@@ -575,9 +575,9 @@ impl EngineService {
 
     /// Decode and apply one command, appending its events to `events`.
     ///
-    /// Answers the index this command's events start at. A caller reusing the
-    /// buffer must continue from there: everything below it belongs to an
-    /// earlier command.
+    /// The legacy and replay paths enter here; the seat path has already
+    /// decoded the record to check the account, so it calls [`Self::apply_decoded`]
+    /// directly instead of decoding a second time.
     fn apply_into(
         &mut self,
         payload: &[u8],
@@ -585,8 +585,22 @@ impl EngineService {
         events: &mut Vec<Event>,
     ) -> Result<usize, ServiceError> {
         let command = decode_command(payload).map_err(ServiceError::Wire)?;
+        Ok(self.apply_decoded(&command, log_pos, events))
+    }
+
+    /// Apply one already-decoded command, appending its events to `events`.
+    ///
+    /// Answers the index this command's events start at. A caller reusing the
+    /// buffer must continue from there: everything below it belongs to an
+    /// earlier command.
+    fn apply_decoded(
+        &mut self,
+        command: &Command,
+        log_pos: LogPos,
+        events: &mut Vec<Event>,
+    ) -> usize {
         let start = events.len();
-        self.engine.on_command(&command, log_pos, events);
+        self.engine.on_command(command, log_pos, events);
         self.metrics.note_applied(log_pos);
         for event in &events[start..] {
             match event {
@@ -603,7 +617,7 @@ impl EngineService {
             }
         }
         self.refresh_book_metrics(false);
-        Ok(start)
+        start
     }
 
     /// Replay the log's `SessionOpenEvent` for `session`.
@@ -909,13 +923,7 @@ impl EngineService {
             );
             return;
         }
-        let start = match self.apply_into(message.command, log_pos, events) {
-            Ok(start) => start,
-            Err(error) => {
-                eprintln!("engine: seat {} command: {error}", message.seat_id);
-                return;
-            }
-        };
+        let start = self.apply_decoded(&command, log_pos, events);
         let produced = &events[start..];
         if !self.replaying {
             self.advance_market_data(produced);
@@ -1937,6 +1945,21 @@ mod tests {
         assert!(!events.is_empty());
         let bytes = encode_event(&events[0]);
         assert!(deepbook_engine_core::decode_event(&bytes).is_ok());
+    }
+
+    #[test]
+    fn a_decoded_command_applies_like_the_wire_path() {
+        let mut direct = EngineService::new(config());
+        let mut wired = EngineService::new(config());
+        let command = limit(1, "S1", Side::Sell, 100, 10);
+        let wire_events = wired
+            .apply(&encode_command(&command), 1)
+            .expect("wire apply");
+        let mut events = Vec::new();
+        let start = direct.apply_decoded(&command, 1, &mut events);
+        assert_eq!(0, start);
+        assert_eq!(wire_events, events);
+        assert_eq!(direct.book_hash(), wired.book_hash());
     }
 
     #[test]

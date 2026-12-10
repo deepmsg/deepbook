@@ -77,7 +77,7 @@ opening a new level is an array write and a bit set. The duplicate-`ClOrdID`
 window is a fixed-capacity open-addressed table at half load. Keys and
 remembered state live in parallel arrays, and occupancy lives in a side bitmap
 (256 KiB for the 2M-slot table, L2-resident), so an empty slot costs one bitmap
-word and the 56 MiB key array is read only when the slot is occupied. Eviction
+word and the 48 MiB key array is read only when the slot is occupied. Eviction
 closes the probe chain with backward-shift deletion: no tombstones and no
 rebuild. The hash mixes three little-endian words (the account, then the id in
 two halves) through three multiply/xor-shift rounds, is computed once per

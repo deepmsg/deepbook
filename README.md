@@ -15,6 +15,7 @@ state twice.
 Jump to: [Architecture](#architecture) ·
 [Matching engine (Radix-64)](#matching-engine) ·
 [Benchmarks](#benchmark) ·
+[Capacity](#capacity-on-the-2026-12-cloud-rig) ·
 [Multi-seat & DeepOUCH](#multi-seat-routing-and-deepouch) ·
 [QuestDB archive](#time-series-archive-questdb) ·
 [Cluster & failover](#cluster-mode)
@@ -73,16 +74,20 @@ and a **price band with a three-level radix-64 bitmap** (ADR 0011): each side
 is a contiguous `Box<[PriceLevel]>` over a 262,144-tick band (4 MiB per side)
 plus `l0`/`l1`/`l2` words, so the best price is three `tzcnt`/`lzcnt`s and
 opening a new level is an array write and a bit set. The duplicate-`ClOrdID`
-window is a fixed-capacity open-addressed table at half load, with keys and
-remembered state in parallel arrays so a probe touches only the keys; eviction
-closes the probe chain with backward-shift deletion, so it has no tombstones
-and never rebuilds, and its hash ends in a murmur-style mix: a long run of
-unique ids used to degrade from microseconds to minutes per command when the
-window rolled. An order priced outside
-the band still rests, in a cold `BTreeMap` (`outlier_inserts` counts the one
-allocating path). When the last trade comes within 16,384 ticks of an edge,
-or leaves the band, the base moves once, aligned to 65,536 ticks, and is
-persisted in the engine snapshot (v3). It implements limit and market orders,
+window is a fixed-capacity open-addressed table at half load. Keys and
+remembered state live in parallel arrays, and occupancy lives in a side bitmap
+(256 KiB for the 2M-slot table, L2-resident), so an empty slot costs one bitmap
+word and the 56 MiB key array is read only when the slot is occupied. Eviction
+closes the probe chain with backward-shift deletion: no tombstones and no
+rebuild. The hash mixes three little-endian words (the account, then the id in
+two halves) through three multiply/xor-shift rounds, is computed once per
+insert and reused by the eviction re-probe; a long run of unique ids used to
+degrade from microseconds to minutes per command when the window rolled. An
+order priced outside the band still rests, in a cold `BTreeMap`
+(`outlier_inserts` counts the one allocating path). When the last trade comes
+within 16,384 ticks of an edge, or leaves the band, the base moves once,
+aligned to 65,536 ticks, and is persisted in the engine snapshot (v3). It
+implements limit and market orders,
 DAY/GTC/IOC/FOK, cancel/replace (a same-price size reduction keeps queue
 priority), post-only, self-trade prevention (off, cancel resting, or reject
 taker), the common pre-trade limits, a bounded duplicate-`ClOrdID` window and
@@ -210,6 +215,54 @@ and the multi-host run are the next capacity steps.
 These are single-host e2e numbers, not the bench machine's
 numbers above: different topology, separate binaries and no market data.
 
+### Capacity on the 2026-12 cloud rig
+
+The five-host campaign (below) measures capacity in its single-member cells on
+Alibaba Cloud `ecs.c9i.8xlarge` instances (16 physical cores, SMT off). node0
+runs the member, its archive and the DPDK media; node3 runs four
+`ouch-gateway` processes (eight seats) and four `ouch-bench` workers. The
+archive is on `tmpfs`; on a disk, an archive write stall propagates through
+`commit-pos` into a shared apply stall and the capacity stops being the
+engine's (see [Cloud benchmark campaign](#cloud-benchmark-campaign-2026-12)).
+Each cell is 60 s plus 5 s of warm-up, three reps, with `completed == sent`,
+`rejected == 0`, `unanswered == 0` and p99 < 500 µs.
+
+| workload | highest 3/3-clean rate | p99 |
+|---|---:|---|
+| non-crossing (pipe) | **810K orders/s** | 135–169 µs |
+| crossing | **760K orders/s** | 156–175 µs |
+
+That is the highest rate clean in all three reps, not a single-run ceiling:
+820K pipe is bistable (2/3) and 850K fences, and crossing is 0/3 at 770K. At
+every fence the per-seat outbox high-water is 8.36–8.39 MB, i.e. the 8 MiB/seat
+cap; clean cells sit at 13 KB–362 KB. The next wall is the outbox/gateway drain
+feedback, not engine CPU or the media driver.
+
+The changes behind the numbers were paired A/B on the same boot,
+interleaved per rep, swapping only the engine or gateway container:
+
+- **#54**, on #52's single-table parallel-array layout and backward-shift
+  deletion, adds the zero-allocation apply path, cheaper matching, thread
+  placement and an opt-in batched egress: pipe 500K → 700K (+40%), crossing
+  460K → ≥640K (≥+39%); fixed-rate p99 fell 13–41% on pipe and 15–17% on
+  crossing.
+- **#55** three-word id hash and occupancy bitmap: clean ceiling 620K → 720K
+  (+16%).
+- **#56** epoll direct write, unchanged-interest elision and zero-allocation
+  report rendering: at 720K the median p99 fell 16% in two of three pairs (the
+  third reversed); no ceiling change is claimed.
+- **#57** seven engine hot-path commits (one decode per command, no per-order
+  clock read, incremental outbox accounting, dirty-seat egress, single-fill
+  fast path, allocation-free book shape, and the allocation gate): pipe
+  700–720K → 810K (+13–16%), crossing 640K → 760K (+19%); the control's 740K
+  cell was 0/3 at 284–295 ms and this branch is 3/3 at 114–122 µs.
+
+Only same-rep pairs are comparable, and absolute numbers do not cross boots;
+the control's own clean point moved between boots, so the deltas, not
+rung-to-rung arithmetic, are the result. Above 700K the stack cannot be
+instrumented with `perf` without pushing it over the cliff, so attribution
+stops at 640K.
+
 ## Multi-seat routing and DeepOUCH
 
 One gateway hosts many seats over one cluster session. A seat is one account
@@ -297,6 +350,7 @@ Run it (the full recipe, including the no-Docker QuestDB start, is
 cargo build --release -p deepbook-questdb-sink
 target/release/questdb-sink --cluster-dir <cluster dir> --aeron-dir <aeron dir> \
   --questdb 'http::addr=127.0.0.1:9000;protocol_version=2;'
+# add --follow to tail a growing recording continuously across leadership terms
 # without --questdb it is a dry run: every row is encoded, nothing is sent
 deploy/questdb/demo.sh <cluster dir> <aeron dir>   # schema, replay, TCA answers
 deploy/questdb/chaos.sh <cluster dir> <aeron dir> <to-position> 3   # kill, restart, compare
@@ -323,8 +377,30 @@ The hot-path isolation is measured, not assumed: with QuestDB stopped with
 `SIGSTOP` and the sink blocked on its flush, the FIX benchmark's p99 was
 215 µs against a 265–292 µs baseline; with QuestDB ingesting on the same
 8-core host, p99 rose to 7.6 ms. That is host CPU contention, not a
-sink/cluster interaction, so the strict "within 1%" claim needs a separate host
-or a cgroup for the projection.
+sink/cluster interaction, so isolating the hot-path p99 requires running
+QuestDB off-host or in a separate cgroup (verified on the multi-host rig below).
+
+### The sink across a leader change (2026-12)
+
+The cloud campaign runs the sink on a follower, following that member's local
+recording, through a `kill -9` of the leader. In Suite 4 (30,000 crossing
+orders/s, three members, 60 s per arm) the QuestDB counts equal the engine's
+cumulative counters at the end of each sink arm: 1.95M fills after B, 2.925M
+after B2, and the tables stay at 2.925M in A2 while the engine reaches 3.9M
+with the sink stopped. The four tables sum to the sink's own `rows` counter
+exactly (23,402,899 at the end of B2), and the sink adds no measurable latency:
+p99 is 156–178 µs with the sink on or off. In Suite 5 the sink stays on the
+follower across term 0 → term 1 without moving hosts; the leader is replaced in
+2.27–2.50 s with the campaign timers. After quiesce, one sentinel order and
+a second wait, all three engines' `book_hash` equals the sink's
+(`0xf6ab23e09cf6885a`) and the sink's 303,538 fills equal `filled_total`.
+
+The counts are cumulative over the recording, because the sink starts at the
+beginning and stays through the arms: compare them with the engine's cumulative
+counters, not with one arm's fills, and compare absolute counts only after a
+reset. The engine's `book_hash` metric is refreshed on a 4,096-command boundary
+or a timer, so an active cell's hash is not a final-state value; the hash
+comparison is made after quiesce, where the timer has caught it up.
 
 The synthetic generator (`crates/questdb-sink/tests/synthetic_log.rs`) writes a
 real archive recording of a `SessionOpen`, two `BindSeat`s and N `SeatCommand`s,
@@ -376,6 +452,16 @@ order, the band levels and their base price (schema v3), the idempotency
 window, the DAY/GTC flag, the open-order counts and the kill switches. A
 restored engine has the same book hash and produces the same future order ids
 and events as the engine that wrote the snapshot.
+
+The cluster adapter's apply path is allocation-free in steady state. A seat
+command is decoded once (the `apply_decoded` path), book metrics refresh on a
+4,096-command boundary instead of a clock read per order, the per-seat outbox
+budget is accounted incrementally, egress flushes only the seats with unsent
+entries, and a command that fills at most once keeps its liquidity on the
+stack. Two gates hold that: `crates/engine-cluster/tests/allocations.rs` drives
+the seat path and asserts zero allocations per event (it counted seven before),
+and `service_allocations.rs` holds zero over 10,000 fills across routing, the
+outbox budget, the dirty marks and two metrics boundaries.
 
 `engine-cluster` has the SBE `DBS2` snapshot record and the `DBS3`
 envelope around it (seat pins, epochs, generations and outbox contents), the
@@ -559,14 +645,20 @@ recovery times: about 4.2–4.5 s here, where all three members share one
 machine.
 
 **That number is the single-machine one and it does not carry across hosts.**
-On four separate machines a failover takes about 13.6 s, and the heartbeat is
-not what governs it: a follower's election state does not move until
-`aeron.image.liveness.timeout` (10 s by default) plus another 3.6 s, and the
-election itself takes 0.4 s. Raising or lowering `leader.heartbeat.timeout`
-barely moves the total, because it only lengthens one phase inside that window.
+With the default `aeron.image.liveness.timeout` (10 s), a four-host failover
+took about 13.6 s: a follower's election state does not move until that timeout
+expires, and the election itself takes 0.4 s. Raising or lowering
+`leader.heartbeat.timeout` barely moves that, because it only lengthens one
+phase inside the window. The 2026-12 campaign lowers the window to 2 s
+(`CLUSTER_IMAGE_LIVENESS=2s`, heartbeat 1 s, leader heartbeat 100 ms, election
+500 ms, status 50 ms) and the same `kill -9` is replaced in 2.27–2.50 s;
+across eight cloud cells the result was 1.82–2.56 s, and the local four-host
+rig gives 1.5–1.7 s. A replicated log destination left in place was a separate
+12 s block in the same path; it is fixed in the pinned deepmsg. The Suite 5
+cell before that fix replaced the leader in 35.7 s.
 Anything that must outlast a failover — the gateway's
-`--new-leader-timeout-ms`, a client's own timer — has to be sized against the
-image liveness setting, not against this 4.2–4.5 s.
+`--new-leader-timeout-ms`, a client's own timer — still has to be sized against
+the configured image-liveness window, not against the election alone.
 
 Market data is off in this topology: every member applies the log, so every
 member would publish its own stream (ADR 0006).
@@ -645,11 +737,6 @@ The dashboard panels cover benchmark RTT/throughput, market-data rate, book
 levels and quantity, trades, and the cluster's commit position, snapshot count
 and role. ADR 0008 records the market-data wiring and the admin design.
 
-## Dependency on deepmsg
-
-deepmsg is pinned by revision, not by branch. The pin and the local-development
-patch recipe are in [`docs/deps.md`](docs/deps.md).
-
 ## Cloud benchmark campaign (2026-12)
 
 The five-host M8/capacity campaign (three members, a gateway/load host and a
@@ -659,7 +746,34 @@ pre-registration, plan and result tree are under
 [`benchmarks/2026-12-m8-cloud/`](benchmarks/2026-12-m8-cloud/). The member
 lifecycle is the unchanged `deploy/cluster-4host/run-cluster.sh`; the campaign
 adds four OUCH gateways, an eight-connection load, the M8 sink and the
-collection scripts.
+collection scripts. The capacity results are under
+[Capacity](#capacity-on-the-2026-12-cloud-rig); the sink's Suite 4/5 results
+are under [Time-series archive](#time-series-archive-questdb).
+
+### What the archive does to a single member
+
+A single-member cluster is a quorum of one, so `commit-pos` is the local
+archive's `RecordingPos`. An archive `write()` that stalls for T ms freezes
+`commit-pos` for T ms, and the engine applies nothing; four load workers see the
+same stall. This was measured, not inferred: with the archive on a disk, writes
+took 8–43 ms and the four workers shared 43.9 ms stalls; on `tmpfs` the same
+writes take 55–84 µs and the shared stalls disappear, leaving 1–5 ms of
+client-side network jitter. The capacity numbers here run the archive on
+`tmpfs`; a deployment on disk needs the archive's write path (preallocation,
+segment sizing, dirty-page policy) fixed before its capacity numbers mean
+anything.
+
+### The media driver is not the wall
+
+Three deepmsg DPDK driver branches (ready-ring laziness, a neighbour cache and
+verified UDP) measured no p50 gain in the single-member cell, and p99 was
+dominated by the storage tail above. The remaining wall is the per-seat outbox
+and the gateway's drain feedback, not the media driver.
+
+## Dependency on deepmsg
+
+deepmsg is pinned by revision, not by branch. The pin and the local-development
+patch recipe are in [`docs/deps.md`](docs/deps.md).
 
 ## License
 
